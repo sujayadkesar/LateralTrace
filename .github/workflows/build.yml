@@ -1,0 +1,64 @@
+name: Build
+
+# Builds and tests LateralTrace.exe on every push to main and every pull request.
+# The exe and its SHA-256 are kept as a workflow artifact for 30 days.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable-x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -vV
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-gnu-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('rust-toolchain*') }}
+          restore-keys: windows-gnu-
+
+      # unit tests, release build, DLL-import check, end-to-end scenario
+      - name: Build and test
+        shell: powershell
+        run: .\build.ps1 -Test
+
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash release/LateralTrace.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  LateralTrace.exe" | Set-Content -Encoding ascii -NoNewline release/SHA256SUMS.txt
+          "### LateralTrace.exe`n`nSHA-256: ``$h``" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LateralTrace-${{ github.sha }}
+          path: |
+            release/LateralTrace.exe
+            release/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error

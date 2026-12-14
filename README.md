@@ -36,7 +36,8 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 - **A report that reads like an incident write-up.** It opens with the headline, key numbers and an executive summary. Then comes a scroll-driven story: a fixed visual on the left replays the attack while the clock ticks forward, and the narrative on the right walks through each step with its evidence and how to detect it.
 - **An attack flow you can follow.** Hosts are laid out left to right in the order they were reached, and time runs downwards. Every arrow is one hop: who went where, how, with which account, and when. Inbound and outbound are always clear.
 - **A propagation map**, from entry points to each further hop. Double-click any host to see only what came in (left) and what went out (right).
-- **Replay and export.** You can play the intrusion back at up to 8× speed, filter by method (RDP, SSH, SMB, PsExec, WinRM and more), and save the playback as an **MP4/WebM video** or the view as a PNG.
+- **A forensic report to hand over.** One click builds a print-ready A4 document: cover, document control, executive summary, scope and evidence items, methodology, key findings with their original fields, attack path, timeline, hosts, accounts, indicators of compromise, ATT&CK mapping, recommendations, limitations and an evidence index. Open it and print to PDF, or keep the HTML.
+- **Replay and export.** You can play the intrusion back at up to 8× speed, filter by method (RDP, SSH, SMB, PsExec, WinRM and more), and save the playback as an **MP4/WebM video** (with live progress while it records) or the view as a PNG.
 - **Filters that apply everywhere:**
   - a calendar date and time range;
   - account and host checklists ("everything except these two");
@@ -113,6 +114,7 @@ The report has these views:
   - recommendations.
 - **Attack flow** and **Propagation map:** playback, method filter, *Attack path* / *All hops*, failed-only and inferred hops, PNG and video export.
 - **Timeline**, **Categories** (one card per technique family; counts follow the filters), **Hosts** (inbound and outbound peers per host), **Accounts**, **Sessions** (logon sessions joined on host and Logon ID) and **ATT&CK** (observed techniques by tactic).
+- **Forensic report** (in the sidebar and on the incident report): see below.
 - **Sources & method:**
   - input files and how their times were read;
   - warnings and caps;
@@ -120,6 +122,27 @@ The report has these views:
   - the full rule catalogue with logic and references.
 
 You can try it with [`docs/sample-report.html`](docs/sample-report.html): download the file and open it in any modern browser. It comes from the synthetic five-host scenario in `testdata/`.
+
+### Forensic report export
+
+<p align="center"><img src="docs/images/forensic-report.png" alt="Forensic report export" width="900"></p>
+
+*Forensic report* builds a self-contained, print-ready document from the analysis, in the time zone the report is showing. You fill in the title, case reference, analyst, organisation and classification (Confidential, TLP and so on), choose the sections, how much of the timeline to include, and whether to use all findings or only the ones matching the current filters. You can add your own notes to the executive summary.
+
+The document has a cover page, document control and contents, then:
+
+1. executive summary with key figures and the narrative;
+2. scope and evidence: each input file as an evidence item (E1, E2 …) with its host, rows, size, time span and parse errors, and each host's own address and default gateway;
+3. methodology;
+4. key findings, each with time, host, source, account, process, command line, the reasons it was flagged, ATT&CK, the rule, and its original plaso fields;
+5. attack path: first access, pivot chains and every source → target path;
+6. timeline of significant events, grouped by day;
+7. hosts and 8. accounts;
+9. indicators of compromise: addresses, URLs, accounts, persistence, tools and command lines;
+10. ATT&CK mapping, 11. recommendations, 12. limitations and processing notes;
+13. appendices: the rules that fired, and an index from every cited finding (`#id`) to its evidence item, row and log source.
+
+Pages carry the classification at the top and the case and page number at the bottom. *Open, print or save as PDF* opens it in a new tab with a print button; *Download HTML* keeps it as one file.
 
 ## Time zones
 
@@ -186,10 +209,12 @@ Every finding is mapped to MITRE ATT&CK. The rule catalogue in the report (*Sour
   - the processes and share accesses inside the session.
 
   A process started inside a remote session is reported as remote execution.
-- **IP → host** attribution comes only from events that carry both an IP and a workstation name. Ambiguous IPs are never merged.
+- **IP → host** attribution comes from events that carry both an IP and a workstation name, and from each host's own interface configuration in its registry (`Tcpip\Parameters\Interfaces`), so events from a host's own address are recognised as local. An address used by several machines over time (DHCP) is resolved per event, only when the names seen within 12 hours agree. A host's default gateway is labelled as such, because sources behind it may be hidden by NAT.
+- **Duplicate records:** newer plaso versions write each event-log record twice (Creation Time and Content Modification Time). Each record is counted once.
+- **WinRM** shells (event 91) are attributed to the client address and account Windows records in the resource URI; a shell from `::1` is local.
 - **Accounts** are normalised to `DOMAIN\user`. A bare user name is matched to the account only when one domain-qualified match exists.
 - **Execution source:** a service, task or WMI execution that has no source is linked to the network logon that preceded it within 120 s. These links are marked *inferred*.
-- **Brute force** is at least 10 failures with no gap longer than 5 minutes. **Spraying** is at least 5 accounts. Both are checked for success within the next 60 minutes.
+- **Brute force** is at least 10 failures with no gap longer than 5 minutes. **Spraying** is at least 5 accounts. Both are checked for a success, for one of the guessed accounts, within the next 60 minutes. Bursts from a gateway or from an address seen with three or more workstation names are marked *shared address* and graded one level lower.
 - **Kerberoasting** is at least 3 RC4 service tickets for different services within 60 minutes.
 - **Pivot chains** only follow hops forward in time, from where the attacker arrived to where they went next. Each hop must come within the chain window (24 h by default).
 - **First access** is chosen in this order, and the report states which rule was used:
@@ -231,12 +256,15 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - log clearing, TeamViewer, rclone and a chisel tunnel.
 
   Benign noise is mixed in, including machine-account logons that must be ignored.
-- **`testdata/verify_report.py`** runs the analyser twice and makes 56 checks:
+- **`testdata/verify_report.py`** runs the analyser twice and makes 62 checks:
   - every detection and edge;
   - first access and the `203.0.113.45 → WS01 → FS01 → DC01` pivot chain;
   - host and account summaries, story references and evidence;
+  - real-world plaso variants: duplicate evtx records, WinRM client attribution, a host's own address and gateway from its registry, SMB share reconnect noise;
   - run-to-run determinism;
-  - that the HTML has no external resources.
+  - that the HTML has no external resources and includes the forensic report export.
+
+Every push and pull request is built and tested by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)); pushing a `v*` tag publishes the release with the exe and its SHA-256 ([`release.yml`](.github/workflows/release.yml)).
 
 ### Antivirus note
 
@@ -266,6 +294,7 @@ The detection rules contain the command-line strings of attack tools, so a signa
 | `build.rs` | embeds the icon, version information and manifest |
 | `tools/make_icon.py` | renders `assets/logo.svg` into `assets/LateralTrace.ico` |
 | `testdata/` | synthetic scenario generator and end-to-end verification |
+| `.github/workflows/` | CI build and test, and the tag-driven release |
 
 ## Credits
 

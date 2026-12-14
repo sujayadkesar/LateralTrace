@@ -315,6 +315,18 @@ impl Finding {
     }
 }
 
+/// A host's own network configuration from the registry (Tcpip\\Parameters\\Interfaces).
+#[derive(Clone, Debug)]
+pub struct NetCfg {
+    /// host named by the record (plaso hostname); empty = the host of the timeline file
+    pub host: String,
+    pub file: u32,
+    pub ip: String,
+    /// "static", "dhcp" or "gateway"
+    pub kind: &'static str,
+    pub ts: i64,
+}
+
 /// Lightweight records kept for correlation (not findings themselves).
 #[derive(Clone, Debug)]
 pub struct AdminPriv {

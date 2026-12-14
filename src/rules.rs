@@ -17,6 +17,7 @@ pub struct Out {
     pub admin: Vec<AdminPriv>,
     pub logoffs: Vec<Logoff>,
     pub procs: Vec<ProcRec>,
+    pub netcfg: Vec<NetCfg>,
     pub host_counts: HashMap<String, u64>,
     /// plaso "hostname" values (l2tcsv host column, json_line/plaso hostname); second choice
     /// for attributing a timeline when it has no event-log Computer field.
@@ -38,6 +39,7 @@ impl Out {
         self.admin.extend(o.admin);
         self.logoffs.extend(o.logoffs);
         self.procs.extend(o.procs);
+        self.netcfg.extend(o.netcfg);
         for (k, v) in o.host_counts {
             *self.host_counts.entry(k).or_insert(0) += v;
         }
@@ -1236,7 +1238,22 @@ impl Engine {
             }
             91 => {
                 let mut f = self.mk(rec, Some(e), Cat::WinRm, "WINRM", "Inbound WSMan shell created (WinRM 91)", SEV_MED, Dir::In).mitre(&["T1021.006"]).method("WinRM");
-                f.target = e.f("resourceUri").to_string();
+                let uri = e.f("resourceUri").to_string();
+                let uri = if uri.is_empty() { e.joined() } else { uri };
+                // "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd (DOMAIN\user clientIP: 10.0.0.5)"
+                if let Some((who, ip)) = winrm_client(&uri) {
+                    let (d, u) = split_user(&who);
+                    f.user = u;
+                    f.domain = d;
+                    if is_loopback(&ip) {
+                        f.title = "Local WSMan shell created (WinRM 91, client is this host)".into();
+                        f.sev = SEV_LOW;
+                        f.method = "";
+                    } else {
+                        f.src_ip = ip;
+                    }
+                }
+                f.target = uri;
                 f.outcome = Outcome::Ok;
                 out.findings.push(f);
             }
@@ -1398,32 +1415,57 @@ impl Engine {
     fn smb_ops(&self, rec: &Rec, e: &Evtx, out: &mut Out) {
         let p = e.prov();
         let j = e.joined();
-        let server = e.strings.iter().find_map(|s| {
+        // "\\server\share" (some plaso versions render it with a single leading backslash)
+        let unc = e.strings.iter().find_map(|s| {
             let t = s.trim();
-            if t.starts_with("\\\\") {
-                Some(norm_host(t.trim_start_matches('\\').split('\\').next().unwrap_or("")))
-            } else {
-                None
+            if !t.starts_with('\\') {
+                return None;
             }
+            let body = t.trim_start_matches('\\');
+            let srv = body.split('\\').next().unwrap_or("");
+            // a single leading backslash is also used for NT device paths (\Device\LanmanRedirector):
+            // accept that form only for an IP address or a dotted DNS name
+            if srv.is_empty() || (!t.starts_with("\\\\") && !is_ip(srv) && !(srv.contains('.') && !srv.contains(' '))) {
+                return None;
+            }
+            Some((srv.to_string(), body.to_string()))
         });
         let ip = self.re_ip.find(&j).map(|m| norm_ip(m.as_str())).unwrap_or_default();
         if p.contains("smbclient") {
-            let (title, sev, fail) = match e.eid {
-                31001 => ("SMB client: failed logon to share (31001)", SEV_LOW, true),
-                30803..=30808 => ("SMB client: connection problem to server", SEV_INFO, true),
-                30800 => ("SMB client: server name cannot be resolved (30800)", SEV_INFO, true),
+            // SMBClient/Connectivity: 30803 connect failed, 30804 connection dropped, 30805 / 30806 session
+            // lost / re-established, 30807 / 30808 share connection lost / re-established
+            let (title, sev, outcome) = match e.eid {
+                31001 => ("SMB client: failed logon to share (31001)", SEV_LOW, Outcome::Fail),
+                30803 => ("SMB client: could not connect to server (30803)", SEV_INFO, Outcome::Fail),
+                30804 => ("SMB client: connection to server dropped (30804)", SEV_INFO, Outcome::Na),
+                30805 => ("SMB client: session to server lost (30805)", SEV_INFO, Outcome::Na),
+                30806 => ("SMB client: session to server re-established (30806)", SEV_INFO, Outcome::Na),
+                30807 => ("SMB client: connection to share lost (30807)", SEV_INFO, Outcome::Na),
+                30808 => ("SMB client: connection to share re-established (30808)", SEV_INFO, Outcome::Na),
+                30800 => ("SMB client: server name cannot be resolved (30800)", SEV_INFO, Outcome::Fail),
                 _ => return,
             };
             let mut f = self.mk(rec, Some(e), Cat::Smb, "SMB-CLIENT", title, sev, Dir::Out).mitre(&["T1021.002"]);
-            f.dst_host = server.unwrap_or_default();
-            if f.dst_host.is_empty() {
-                f.dst_ip = ip;
+            match &unc {
+                Some((srv, path)) => {
+                    if is_ip(srv) {
+                        f.dst_ip = norm_ip(srv);
+                    } else {
+                        f.dst_host = norm_host(srv);
+                    }
+                    f.target = format!("\\\\{}", path);
+                }
+                None => f.dst_ip = ip,
             }
-            if fail {
-                f.outcome = Outcome::Fail;
+            f.outcome = outcome;
+            // a dropped or re-established share connection is routine client state, not a new logon:
+            // keep it on the timeline but out of the movement graph and pivot chains
+            if outcome == Outcome::Fail {
+                f.method = "SMB";
             }
-            f.method = "SMB";
             f.detail = truncate(&j, 500);
+            // connectivity noise: one finding per event type, server or share, status and day
+            f.agg_key = format!("smbc|{}|{}|{}|{}|{}", e.eid, f.dst_ip, f.target.to_ascii_lowercase(), e.strings.first().map(|x| x.as_str()).unwrap_or(""), rec.ts.div_euclid(86_400_000_000));
             out.findings.push(f);
         } else {
             let (title, sev) = match e.eid {
@@ -2054,6 +2096,11 @@ impl Engine {
         let low = text.to_ascii_lowercase();
         let key = if text.starts_with('[') { text[1..].split(']').next().unwrap_or("").to_string() } else { String::new() };
         let kl = key.to_ascii_lowercase();
+        if kl.contains("\\tcpip\\parameters\\interfaces\\") || (key.is_empty() && low.contains("tcpip\\parameters\\interfaces")) {
+            for (kind, ip) in interface_ips(text) {
+                out.netcfg.push(NetCfg { host: norm_host(&rec.hostname), file: rec.file, ip, kind, ts: rec.ts });
+            }
+        }
         let user_from_key = || -> String {
             // HKEY_CURRENT_USER is ambiguous; use NTUSER path from display_name when available
             let d = rec.display_name.to_ascii_lowercase();
@@ -2556,6 +2603,56 @@ fn shell_split(s: &str) -> Vec<String> {
     }
     if !cur.is_empty() {
         out.push(cur);
+    }
+    out
+}
+
+/// `... (DOMAIN\\user clientIP: 10.0.0.5)` in a WinRM 91 resourceUri -> (account, client IP)
+pub(crate) fn winrm_client(uri: &str) -> Option<(String, String)> {
+    let p = uri.rfind("clientIP:")?;
+    let ip = uri[p + 9..].trim_start().split(|c: char| c == ')' || c.is_whitespace()).next().unwrap_or("").trim().to_string();
+    let open = uri[..p].rfind('(')?;
+    let who = uri[open + 1..p].trim().replace("\\\\", "\\");
+    if ip.is_empty() {
+        return None;
+    }
+    Some((who, ip.trim_start_matches("::ffff:").to_string()))
+}
+
+/// IPv4 addresses configured on an interface, from a registry key text such as
+/// `[..\\Tcpip\\Parameters\\Interfaces\\{guid}] IPAddress: [REG_MULTI_SZ] [10.0.0.5]  DefaultGateway: [REG_MULTI_SZ] [10.0.0.1] ...`
+/// (CSV/l2tcsv) or the JSON `values` list of json_line / .plaso.
+pub(crate) fn interface_ips(text: &str) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    for (name, kind) in [("DhcpIPAddress", "dhcp"), ("IPAddress", "static"), ("DhcpDefaultGateway", "gateway"), ("DefaultGateway", "gateway")] {
+        let mut from = 0;
+        while let Some(p) = text[from..].find(name) {
+            let at = from + p;
+            from = at + name.len();
+            // whole value name only ("IPAddress" must not match inside "DhcpIPAddress")
+            if at > 0 {
+                let prev = text.as_bytes()[at - 1];
+                if prev.is_ascii_alphanumeric() {
+                    continue;
+                }
+            }
+            let rest = &text[from..];
+            let mut end = ["  ", "],", "\"]"].iter().filter_map(|m| rest.find(m)).min().unwrap_or(rest.len()).min(160);
+            while end > 0 && !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let seg = &rest[..end];
+            for tok in seg.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+                if tok.split('.').count() == 4 && tok.split('.').all(|o| !o.is_empty() && o.len() <= 3 && o.parse::<u16>().map(|v| v < 256).unwrap_or(false)) {
+                    if tok == "0.0.0.0" || tok.starts_with("127.") || tok.starts_with("169.254.") || tok.starts_with("255.") {
+                        continue;
+                    }
+                    if !out.iter().any(|(k, i)| *k == kind && i == tok) {
+                        out.push((kind, tok.to_string()));
+                    }
+                }
+            }
+        }
     }
     out
 }

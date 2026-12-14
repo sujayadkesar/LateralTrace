@@ -58,7 +58,7 @@ function hopTip(h) {
 
 /* ---------- shared controller: DOM, method chips, player, recording */
 function GraphView(kind, el, opts) {
-  const V = {kind, el, hops: [], dirty: true, raf: 0, rec: null, hover: null, sel: null, drag: null};
+  const V = {kind, el, hops: [], dirty: true, raf: 0, rec: null, recPhase: null, recInfo: null, hover: null, sel: null, drag: null};
   el.innerHTML = `<div class="ph"><div><h1>${opts.title}</h1><div class="sub">${opts.sub}</div></div><div class="acts">
       <button class="btn" data-a="png" title="Save the current view as a PNG image">${ico("image")} Save image</button>
       <button class="btn rec" data-a="rec" title="Replay from the first hop and save it as a video file">${ico("rec")} <span>Record video</span></button></div></div>
@@ -68,7 +68,7 @@ function GraphView(kind, el, opts) {
       ${opts.tools || ""}<span class="sp"></span><span class="small muted" data-a="count"></span><button class="btn" data-a="fit">${ico("fit")} ${opts.fitLabel || "Fit"}</button></div>
     <div class="gmeth" data-a="meth"></div>
     <div class="gplay"><button class="btn pri" data-a="play" style="min-width:92px">${ico("play")} Play</button><select data-a="speed" title="Playback speed"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select><input type="range" data-a="slider" min="0" max="1000" value="1000"><span class="clk" data-a="clock"></span></div>
-    <div class="gwrap"><canvas></canvas><div class="reclbl">● REC — replaying from the first hop</div><div class="ghint">${opts.hint}</div></div>`;
+    <div class="gwrap"><canvas></canvas><div class="reclbl"></div><div class="ghint">${opts.hint}</div></div>`;
   const q = a => $(`[data-a="${a}"]`, el);
   V.cv = $("canvas", el);
   V.wrap = $(".gwrap", el);
@@ -92,13 +92,13 @@ function GraphView(kind, el, opts) {
   }
   function ui() {
     q("play").innerHTML = P.playing ? `${ico("pause")} Pause` : `${ico("play")} ${P.p >= P.N || P.p === 0 ? "Play" : "Resume"}`;
-    q("rec").classList.toggle("live", !!V.rec);
-    $("span", q("rec")).textContent = V.rec ? "Stop recording" : "Record video";
-    $(".reclbl", el).classList.toggle("on", !!V.rec);
+    q("rec").classList.toggle("live", !!V.recPhase);
+    q("rec").classList.toggle("busy", V.recPhase === "prep" || V.recPhase === "save");
+    $("span", q("rec")).textContent = {prep: "Starting…", rec: "Stop recording", save: "Saving…"}[V.recPhase] || "Record video";
     uiClock();
   }
   V.ui = ui;
-  q("play").onclick = () => P.playing ? P.pause() : P.play();
+  q("play").onclick = () => { if (V.rec) return; P.playing ? P.pause() : P.play(); };
   q("speed").onchange = e => { P.speed = +e.target.value; };
   q("slider").oninput = e => { P.playing = false; P.p = +e.target.value / 1000 * P.N; ui(); V.invalidate(); };
   /* toolbar */
@@ -138,7 +138,8 @@ function GraphView(kind, el, opts) {
     V.fitWrap();
     P.tick(now);
     V.draw(now / 1000);
-    if (P.playing || V.rec || V.anim) V.raf = requestAnimationFrame(V.loop);
+    if (V.recPhase && now - (V.recDrawn || 0) > 250) { V.recDrawn = now; recStatus(V); }
+    if (P.playing || V.rec || V.recPhase || V.anim) V.raf = requestAnimationFrame(V.loop);
   };
   V.kick = () => { if (!V.raf) V.raf = requestAnimationFrame(V.loop); };
   V.invalidate = () => V.kick();
@@ -168,28 +169,79 @@ function GraphView(kind, el, opts) {
   window.addEventListener("resize", () => { if (CUR === kind) V.invalidate(); });
   return V;
 }
+/* Recording runs in phases so the user always sees what is happening:
+   prep (the browser starts its video encoder, which can take a few seconds) → rec (replaying,
+   with elapsed time, hop and time left) → save (closing the file) → a toast with the file name and size. */
 function recordView(V) {
-  if (V.rec) { V.player.onEnd = null; V.player.playing = false; if (V.rec.state !== "inactive") V.rec.stop(); return; }
+  if (V.recPhase === "prep" || V.recPhase === "save") return;
+  if (V.rec) { stopRecording(V, true); return; }
   if (!window.MediaRecorder || !V.cv.captureStream) { toast("This browser cannot record the canvas. Open the report in Edge or Chrome."); return; }
   if (!V.hops.length) { toast("Nothing to record: no hops match the current filters."); return; }
+  V.player.pause();
+  V.recPhase = "prep"; V.recInfo = {t0: performance.now()};
+  V.ui(); recStatus(V);
+  // let the browser paint "Preparing" before the encoder start-up blocks it
+  requestAnimationFrame(() => setTimeout(() => startRecording(V), 40));
+}
+function startRecording(V) {
   const types = ["video/mp4;codecs=avc1.640028", "video/mp4;codecs=avc1.42E01E", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
   const mime = types.find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (e) { return false; } }) || "";
   let stream, rec;
+  const fail = msg => { V.rec = null; V.recPhase = null; V.ui(); recStatus(V); toast(msg, 6000); };
   try { stream = V.cv.captureStream(30); rec = new MediaRecorder(stream, mime ? {mimeType: mime, videoBitsPerSecond: 10e6} : {videoBitsPerSecond: 10e6}); }
-  catch (err) { toast("Recording is not available here: " + err.message); return; }
+  catch (err) { fail("Recording is not available here: " + err.message); return; }
   const chunks = [];
-  rec.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  const name = `LateralTrace_${V.kind === "flow" ? "attack-flow" : "propagation-map"}_${fileSafe(CASE)}`;
+  rec.ondataavailable = ev => { if (ev.data && ev.data.size) { chunks.push(ev.data); V.recInfo.bytes = (V.recInfo.bytes || 0) + ev.data.size; } };
+  rec.onerror = ev => { try { stream.getTracks().forEach(t => t.stop()); } catch (e) { /* already stopped */ } fail("Recording failed: " + ((ev.error && ev.error.message) || "the browser stopped the encoder")); };
+  rec.onstart = () => {
+    // the encoder is running: replay from the first hop
+    V.recPhase = "rec"; V.recInfo.start = performance.now();
+    V.player.p = 0; V.player.play();
+    V.ui(); recStatus(V);
+  };
   rec.onstop = () => {
     stream.getTracks().forEach(t => t.stop());
-    V.rec = null; V.player.onEnd = null; V.ui(); V.invalidate();
-    const type = (rec.mimeType || mime || "video/webm").split(";")[0], ext = /mp4/.test(type) ? "mp4" : "webm";
-    if (chunks.length) { download(`LateralTrace_${V.kind === "flow" ? "attack-flow" : "propagation-map"}_${fileSafe(CASE)}.${ext}`, new Blob(chunks, {type}), type); toast(`Saved the ${ext.toUpperCase()} video to your downloads folder.`, 4000); }
+    V.recPhase = "save"; recStatus(V); V.ui();
+    setTimeout(() => {
+      const type = (rec.mimeType || mime || "video/webm").split(";")[0], ext = /mp4/.test(type) ? "mp4" : "webm";
+      const cancelled = V.recInfo.cancelled;
+      V.rec = null; V.recPhase = null; V.player.onEnd = null; V.ui(); recStatus(V); V.invalidate();
+      if (!chunks.length) { toast("The browser produced no video data. Try again, or use Edge or Chrome.", 6000); return; }
+      const blob = new Blob(chunks, {type});
+      download(`${name}.${ext}`, blob, type);
+      toast(`${cancelled ? "Stopped early. " : ""}Saved ${name}.${ext} (${fmtBytes(blob.size)}, ${fmtSecs((performance.now() - V.recInfo.start) / 1000)}) to your downloads folder.`, 6000);
+    }, 30);
   };
   V.rec = rec; V.hover = null; V.hoverKey = null; tip();
-  V.player.p = 0;
-  V.player.onEnd = () => setTimeout(() => { if (rec.state !== "inactive") rec.stop(); }, 1600);
-  rec.start(250);
-  V.player.play();
+  V.player.onEnd = () => setTimeout(() => stopRecording(V, false), 1600);
+  try { rec.start(250); }
+  catch (err) { stream.getTracks().forEach(t => t.stop()); fail("Recording could not start: " + err.message); }
+}
+function stopRecording(V, byUser) {
+  const rec = V.rec;
+  if (!rec) return;
+  V.recInfo.cancelled = byUser && V.player.p < V.player.N;
+  V.player.onEnd = null; V.player.playing = false;
+  if (rec.state !== "inactive") { V.recPhase = "save"; V.ui(); recStatus(V); rec.stop(); }
+}
+const fmtSecs = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+const fmtBytes = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+/* the status pill over the canvas (a DOM element, so it never appears in the video itself) */
+function recStatus(V) {
+  const el = $(".reclbl", V.el), ph = V.recPhase;
+  el.className = "reclbl" + (ph ? " on " + ph : "");
+  if (!ph) return;
+  const I = V.recInfo || {}, P = V.player;
+  let txt, pct = 0;
+  if (ph === "prep") txt = `Preparing the video encoder… ${fmtSecs((performance.now() - I.t0) / 1000)}`;
+  else if (ph === "save") { txt = "Finishing the video file…"; pct = 100; }
+  else {
+    const el2 = (performance.now() - I.start) / 1000, left = Math.max(0, (P.N - P.p) * STEP_SEC / P.speed) + (P.p < P.N ? 1.6 : 0);
+    pct = P.N ? Math.min(100, P.p / P.N * 100) : 100;
+    txt = `REC ${fmtSecs(el2)} · hop ${Math.min(P.N, Math.ceil(P.p))} of ${P.N} · about ${fmtSecs(left)} left${I.bytes ? " · " + fmtBytes(I.bytes) : ""}`;
+  }
+  el.innerHTML = `<i class="d"></i><span>${esc(txt)}</span><span class="bar"><i style="width:${pct.toFixed(1)}%"></i></span>${ph === "rec" ? `<small>Click “Stop recording” to end early</small>` : ""}`;
 }
 function clockCard(g, x, y, w, t, sub, light) {
   rrect(g, x, y, w, 64, 12); g.fillStyle = light ? "rgba(255,255,255,.96)" : "#0b1020"; g.fill();

@@ -18,6 +18,7 @@ const TEMPLATE: &str = concat!(
     include_str!("../assets/report/06_report.js"),
     include_str!("../assets/report/07_graph.js"),
     include_str!("../assets/report/08_views.js"),
+    include_str!("../assets/report/08b_export.js"),
     include_str!("../assets/report/09_main.js"),
     include_str!("../assets/report/10_tail.html"),
 );
@@ -105,7 +106,7 @@ pub fn build_json(a: &Analysis, meta: &Meta) -> String {
     j.ks("tool", "LateralTrace").ks("version", meta.version).ks("case", &meta.case).ki("generated", meta.generated);
     j.key("elapsed").float(meta.elapsed);
     j.ks("command", &meta.command);
-    j.ki("rows", a.rows as i64).ki("min", a.min_ts).ki("max", a.max_ts).ki("machine_logons", a.machine_logons as i64);
+    j.ki("rows", a.rows as i64).ki("min", a.min_ts).ki("max", a.max_ts).ki("machine_logons", a.machine_logons as i64).ki("dup_records", a.dup_records as i64);
     j.end_obj();
     // categories
     j.key("cats").arr();
@@ -251,7 +252,14 @@ pub fn build_json(a: &Analysis, meta: &Meta) -> String {
         }
         j.end_arr();
         j.int_arr("refs", &r.refs);
+        j.ks("how", r.how);
         j.end_obj();
+    }
+    j.end_arr();
+    // the analysed hosts' own addresses and gateways
+    j.key("net").arr();
+    for n in &a.net {
+        j.obj().ks("ip", &n.ip).ks("host", &n.host).ks("kind", n.kind).ki("first", n.first).ki("last", n.last).end_obj();
     }
     j.end_arr();
     // chains

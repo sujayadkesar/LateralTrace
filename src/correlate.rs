@@ -5,7 +5,7 @@
 use crate::model::*;
 use crate::rules::Out;
 use crate::util::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub struct Options {
     pub max_per_rule: usize,
@@ -70,6 +70,19 @@ pub struct Resolution {
     pub ip: String,
     pub names: Vec<(String, u64)>,
     pub refs: Vec<u32>,
+    /// "evidence" (events naming both), "interface" (the host's own registry configuration)
+    /// or "time" (several names over time: resolved per event by the nearest observation)
+    pub how: &'static str,
+}
+
+/// An analysed host's own address or default gateway (registry interface configuration).
+#[derive(Clone, Debug)]
+pub struct NetAddr {
+    pub ip: String,
+    pub host: String,
+    pub kind: &'static str,
+    pub first: i64,
+    pub last: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +147,9 @@ pub struct Analysis {
     pub chain_window_us: i64,
     pub warnings: Vec<String>,
     pub machine_logons: u64,
+    /// findings dropped because plaso wrote the same event-log record more than once
+    pub dup_records: u64,
+    pub net: Vec<NetAddr>,
     pub rows: u64,
     pub min_ts: i64,
     pub max_ts: i64,
@@ -204,6 +220,24 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     }
     // ---- 1. deterministic order
     out.findings.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.ev.file.cmp(&b.ev.file)).then(a.ev.row.cmp(&b.ev.row)).then(a.rule.cmp(b.rule)).then(a.title.cmp(&b.title)));
+    // ---- 1b. one event-log record, one finding: newer plaso versions write every evtx record
+    // once per timestamp ("Creation Time" and "Content Modification Time"), which would
+    // double every count. The record identity is file + log + provider + event ID + record number.
+    let before = out.findings.len();
+    {
+        let mut seen: HashSet<(u32, String, &'static str, String)> = HashSet::new();
+        out.findings.retain(|f| !f.ev.log_source.contains(" | record ") || seen.insert((f.ev.file, f.ev.log_source.clone(), f.rule, f.title.clone())));
+        out.procs.sort_by(|a, b| a.ev.file.cmp(&b.ev.file).then(a.ev.row.cmp(&b.ev.row)));
+        let mut seen_p: HashSet<(u32, String)> = HashSet::new();
+        out.procs.retain(|p| !p.ev.log_source.contains(" | record ") || seen_p.insert((p.ev.file, p.ev.log_source.clone())));
+    }
+    let dup_records = (before - out.findings.len()) as u64;
+    if dup_records > 0 {
+        warnings.push(format!(
+            "{} findings came from event-log records that plaso wrote more than once (one event per timestamp type, e.g. Creation Time and Content Modification Time); each record is counted once",
+            dup_records
+        ));
+    }
     // ---- 2. aggregation of artefact duplicates (MACB timestamps, repeated values)
     let mut agg: HashMap<String, usize> = HashMap::new();
     let mut fs: Vec<Finding> = Vec::with_capacity(out.findings.len());
@@ -255,10 +289,111 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             add(&f.dst_ip, &f.dst_host);
         }
     }
-    let resolutions: Vec<Resolution> = res_map.into_iter().map(|(ip, (names, refs))| Resolution { ip, names: names.into_iter().collect(), refs }).collect();
+    let mut resolutions: Vec<Resolution> = res_map.into_iter().map(|(ip, (names, refs))| Resolution { ip, names: names.into_iter().collect(), refs, how: "evidence" }).collect();
+    // the analysed hosts' own addresses and gateways, from their registry interface configuration
+    let mut net_map: BTreeMap<(String, &'static str, String), (i64, i64)> = BTreeMap::new();
+    for n in &out.netcfg {
+        let h = if !n.host.is_empty() { n.host.clone() } else { files.get(n.file as usize).map(|f| f.host.clone()).unwrap_or_default() };
+        if h.is_empty() {
+            continue;
+        }
+        let kind = if n.kind == "gateway" { "gateway" } else { "own" };
+        let e = net_map.entry((n.ip.clone(), kind, h)).or_insert((NO_TS, NO_TS));
+        if n.ts != NO_TS {
+            e.0 = min_ts(e.0, n.ts);
+            e.1 = max_ts(e.1, n.ts);
+        }
+    }
+    let net: Vec<NetAddr> = net_map.into_iter().map(|((ip, kind, host), (first, last))| NetAddr { ip, host, kind, first, last }).collect();
+    let mut own: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for n in net.iter().filter(|n| n.kind == "own") {
+        own.entry(n.ip.clone()).or_default().insert(n.host.clone());
+    }
+    for (ip, hosts) in &own {
+        if hosts.len() != 1 {
+            continue;
+        }
+        let h = hosts.iter().next().unwrap().clone();
+        if let Some(r) = resolutions.iter_mut().find(|r| &r.ip == ip) {
+            r.names = vec![(h, r.names.iter().map(|n| n.1).sum())];
+            r.how = "interface";
+        } else {
+            resolutions.push(Resolution { ip: ip.clone(), names: vec![(h, 0)], refs: Vec::new(), how: "interface" });
+        }
+    }
+    resolutions.sort_by(|a, b| a.ip.cmp(&b.ip));
     let resolved: HashMap<String, String> = resolutions.iter().filter(|r| r.names.len() == 1).map(|r| (r.ip.clone(), r.names[0].0.clone())).collect();
+    // an internal IP seen with several names (DHCP): resolve each event by the names observed
+    // within 12 hours of it, when they agree; a gateway or NAT address keeps changing names and stays an IP
+    const RES_WINDOW: i64 = 12 * 3600 * 1_000_000;
+    let mut res_time: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for r in resolutions.iter_mut().filter(|r| r.names.len() > 1) {
+        if is_external_ip(&r.ip) {
+            continue;
+        }
+        r.how = "time";
+        res_time.insert(r.ip.clone(), Vec::new());
+    }
+    for f in &fs {
+        if f.ts == NO_TS {
+            continue;
+        }
+        let mut add = |ip: &str, name: &str| {
+            if ip.is_empty() || name.is_empty() || is_ip(name) {
+                return;
+            }
+            if let Some(v) = res_time.get_mut(ip) {
+                v.push((f.ts, name.to_string()));
+            }
+        };
+        if f.dir == Dir::In {
+            add(&f.src_ip, &f.src_host);
+        }
+        if f.dir == Dir::Out && !f.src_ip.is_empty() && !f.host.is_empty() {
+            add(&f.src_ip, &f.host);
+        }
+        if !f.dst_ip.is_empty() && !f.dst_host.is_empty() {
+            add(&f.dst_ip, &f.dst_host);
+        }
+    }
+    for v in res_time.values_mut() {
+        v.sort();
+    }
+    let resolve_at = |ip: &str, ts: i64| -> Option<String> {
+        if let Some(h) = resolved.get(ip) {
+            return Some(h.clone());
+        }
+        let v = res_time.get(ip)?;
+        if ts == NO_TS {
+            return None;
+        }
+        let lo = v.partition_point(|x| x.0 < ts - RES_WINDOW);
+        let hi = v.partition_point(|x| x.0 <= ts + RES_WINDOW);
+        let mut name: Option<&String> = None;
+        for x in &v[lo..hi] {
+            match name {
+                None => name = Some(&x.1),
+                Some(n) if n != &x.1 => return None,
+                _ => {}
+            }
+        }
+        name.cloned()
+    };
     for r in resolutions.iter().filter(|r| r.names.len() > 1) {
-        warnings.push(format!("IP {} maps to several host names ({}); it is kept as a separate IP node", r.ip, r.names.iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(", ")));
+        warnings.push(format!(
+            "IP {} maps to several host names over time ({}); each event is attributed to the name seen within 12 h of it when that is unambiguous, otherwise the IP is kept as its own node",
+            r.ip,
+            r.names.iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    for n in net.iter().filter(|n| n.kind == "own") {
+        warnings.push(format!("{} is an address of {} (its registry interface configuration); events from it are local, not lateral movement", n.ip, n.host));
+    }
+    for n in net.iter().filter(|n| n.kind == "gateway") {
+        warnings.push(format!(
+            "{} is the default gateway of {}: connections that arrive from it were forwarded or NAT'd, so the real source may be further away",
+            n.ip, n.host
+        ));
     }
 
     // ---- 3b. account identity: a bare user name that matches exactly one DOMAIN\user seen in the
@@ -400,7 +535,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
                     f.dir = Dir::In;
                 }
                 f.reason(format!(
-                    "Source linked via Logon ID 0x{:x} to the {} logon of {} from {} at {} (finding #{})",
+                    "Source linked via Logon ID 0x{:x} to the {} logon of {} from {} at {} UTC (finding #{})",
                     lid,
                     s.kind,
                     s.user,
@@ -468,7 +603,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         if s.logon_type == 3 {
             f.reason("Processes rarely run under a network (type 3) logon: typical for WinRM, WMI, PsExec -u or scheduled remote execution");
         }
-        f.reason(format!("Logon ID 0x{:x} belongs to the {} logon of {} from {} at {} (finding #{})", p.logon_id, s.kind, s.user, if s.src_ip.is_empty() { &s.src_host } else { &s.src_ip }, fmt_ts(s.start), s.logon_fid));
+        f.reason(format!("Logon ID 0x{:x} belongs to the {} logon of {} from {} at {} UTC (finding #{})", p.logon_id, s.kind, s.user, if s.src_ip.is_empty() { &s.src_host } else { &s.src_ip }, fmt_ts(s.start), s.logon_fid));
         sessions[si].procs.push(f.id);
         fs.push(f);
     }
@@ -534,6 +669,16 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             fails.entry((f.host.clone(), k)).or_default().push(f.id);
         }
     }
+    // addresses shared by many people: a host's default gateway (NAT) or an IP seen with 3+ workstation names
+    let mut shared: HashMap<String, String> = HashMap::new();
+    for r in &resolutions {
+        if r.names.len() >= 3 {
+            shared.insert(r.ip.clone(), format!("{} workstation names were seen behind this address", r.names.len()));
+        }
+    }
+    for n in net.iter().filter(|n| n.kind == "gateway") {
+        shared.insert(n.ip.clone(), format!("this is the default gateway of {}, so connections through it are forwarded or NAT'd", n.host));
+    }
     let mut new_findings: Vec<Finding> = Vec::new();
     for ((host, src), ids) in &fails {
         let mut runs: Vec<Vec<u32>> = Vec::new();
@@ -569,7 +714,12 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             } else {
                 format!("Brute force: {} failed logons from {} against {}", run.len(), src, host)
             };
-            let mut f = Finding::new(cat, "COR-BRUTE", title, SEV_HIGH, Dir::In).mitre(if spray { &["T1110.003"] } else { &["T1110.001"] });
+            let shared_why = shared.get(src.as_str());
+            let mut f = Finding::new(cat, "COR-BRUTE", title, if shared_why.is_some() { SEV_MED } else { SEV_HIGH }, Dir::In).mitre(if spray { &["T1110.003"] } else { &["T1110.001"] });
+            if let Some(w) = shared_why {
+                f.title.push_str(" (shared address)");
+                f.reason(format!("The source address is shared: {}; the failures may come from several people, so severity is medium", w));
+            }
             f.ts = first.ts;
             f.last_ts = last.ts;
             f.count = run.len() as u32;
@@ -584,7 +734,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
                 (x.ev.file, x.ev.row, x.ev.line, x.ts)
             }).collect();
             f.related = run.iter().take(500).copied().collect();
-            f.detail = format!("{} – {} ({}); accounts: {}{}", fmt_ts(first.ts), fmt_ts(last.ts), fmt_dur(last.ts - first.ts), ulist.join(", "), if users.len() > 12 { ", …" } else { "" });
+            f.detail = format!("{} – {} UTC ({}); accounts: {}{}", fmt_ts(first.ts), fmt_ts(last.ts), fmt_dur(last.ts - first.ts), ulist.join(", "), if users.len() > 12 { ", …" } else { "" });
             f.reason(format!("{} failures with gaps of at most 5 minutes (threshold 10)", run.len()));
             if is_external_ip(&f.src_ip) {
                 f.reason("Source is a public IP address");
@@ -593,14 +743,23 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             f.tag(if spray { "spray" } else { "bruteforce" });
             // success after brute force
             let window_end = last.ts + 3_600_000_000;
+            // the success must be for an account that was being guessed (or any account during spraying)
             let succ = fs.iter().find(|s| {
-                s.outcome == Outcome::Ok && s.dir == Dir::In && s.host == *host && src_key(s) == *src && s.ts >= first.ts && s.ts <= window_end && !s.method.is_empty() && !is_anonymous(&s.user)
+                s.outcome == Outcome::Ok
+                    && s.dir == Dir::In
+                    && s.host == *host
+                    && src_key(s) == *src
+                    && s.ts >= first.ts
+                    && s.ts <= window_end
+                    && !s.method.is_empty()
+                    && !is_anonymous(&s.user)
+                    && (spray || users.contains_key(&s.user.to_ascii_lowercase()) || users.keys().all(|u| u.is_empty()))
             });
             let bf_id = (fs.len() + new_findings.len()) as u32;
             f.id = bf_id;
             new_findings.push(f);
             if let Some(s) = succ {
-                let mut g = Finding::new(s.cat, "COR-BRUTE-OK", format!("Successful {} from {} after {} failed attempts", if s.method.is_empty() { "remote logon".to_string() } else if s.method.to_ascii_lowercase().contains("logon") { s.method.to_string() } else { format!("{} logon", s.method) }, src, run.len()), SEV_CRIT, Dir::In).mitre(&["T1110", "T1078"]);
+                let mut g = Finding::new(s.cat, "COR-BRUTE-OK", format!("Successful {} from {} after {} failed attempts", if s.method.is_empty() { "remote logon".to_string() } else if s.method.to_ascii_lowercase().contains("logon") { s.method.to_string() } else { format!("{} logon", s.method) }, src, run.len()), if shared_why.is_some() { SEV_HIGH } else { SEV_CRIT }, Dir::In).mitre(&["T1110", "T1078"]);
                 g.ts = s.ts;
                 g.last_ts = s.ts;
                 g.host = host.clone();
@@ -748,11 +907,11 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     // Analysed hosts: a workstation name reported by the remote side is attacker-controlled,
     // so an external (public) IP is the stronger identity unless the name is a host we hold data for.
     let analysed: BTreeSet<String> = fs.iter().filter(|f| !f.host.is_empty()).map(|f| f.host.clone()).collect();
-    let node_for = |ip: &str, name: &str| -> Option<String> {
+    let node_for = |ip: &str, name: &str, ts: i64| -> Option<String> {
         if !ip.is_empty() {
             let ext = is_external_ip(ip);
-            if let Some(h) = resolved.get(ip) {
-                if !ext || analysed.contains(h) {
+            if let Some(h) = resolve_at(ip, ts) {
+                if !ext || analysed.contains(&h) {
                     return Some(format!("host:{}", h));
                 }
             }
@@ -770,7 +929,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         if ip.is_empty() {
             return None;
         }
-        if let Some(h) = resolved.get(ip) {
+        if let Some(h) = resolve_at(ip, ts) {
             return Some(format!("host:{}", h));
         }
         Some(format!("ip:{}", ip))
@@ -782,8 +941,8 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         if f.method.is_empty() || f.host.is_empty() {
             continue;
         }
-        let src = if !f.src_ip.is_empty() || !f.src_host.is_empty() { node_for(&f.src_ip, &f.src_host) } else { Some(format!("host:{}", f.host)) };
-        let dst = if !f.dst_ip.is_empty() || !f.dst_host.is_empty() { node_for(&f.dst_ip, &f.dst_host) } else { Some(format!("host:{}", f.host)) };
+        let src = if !f.src_ip.is_empty() || !f.src_host.is_empty() { node_for(&f.src_ip, &f.src_host, f.ts) } else { Some(format!("host:{}", f.host)) };
+        let dst = if !f.dst_ip.is_empty() || !f.dst_host.is_empty() { node_for(&f.dst_ip, &f.dst_host, f.ts) } else { Some(format!("host:{}", f.host)) };
         let (Some(src), Some(dst)) = (src, dst) else { continue };
         if src == dst {
             continue;
@@ -920,6 +1079,11 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         }
         if n.external {
             n.roles.insert("External (public IP)".into());
+        }
+    }
+    for a in net.iter().filter(|a| a.kind == "gateway") {
+        if let Some(n) = nodes.get_mut(&format!("ip:{}", a.ip)) {
+            n.roles.insert(format!("Default gateway of {} (sources behind it may be hidden by NAT)", a.host));
         }
     }
 
@@ -1149,6 +1313,8 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         chain_window_us: opts.chain_window_us,
         warnings,
         machine_logons: out.machine_logons,
+        dup_records,
+        net,
         rows,
         min_ts: min_t,
         max_ts: max_t,

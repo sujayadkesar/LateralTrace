@@ -10,6 +10,7 @@
 Exit code 0 when everything passes.
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -121,6 +122,18 @@ def main():
     check("rclone exfiltration on WS02", find(h="WS02", any_text="rclone"))
     check("chisel tunnel on LNX01", find(h="LNX01", any_text="chisel", c="tunnel"))
     check("scp transfer to external host on LNX01", find(h="LNX01", any_text="scp"))
+    # -- real-world plaso variants
+    winrm = find(r="WINRM", h="DC01", e=91)
+    check("WinRM 91 client IP and account attributed (FS01 -> DC01 as da_admin)", any(f.get("si") == "10.10.1.30" and (f.get("u") or "").lower() == "da_admin" for f in winrm), json.dumps(winrm)[:300])
+    check("WinRM 91 shell from ::1 is local, not lateral movement", any("Local WSMan shell" in f.get("n", "") and not f.get("si") for f in winrm))
+    recs = collections.Counter((f["ev"]["f"], f["ev"].get("ls"), f["r"], f["n"]) for f in F if " | record " in (f["ev"].get("ls") or ""))
+    check("each event-log record counted once when plaso writes it twice", D["meta"].get("dup_records", 0) > 0 and max(recs.values()) == 1, str(recs.most_common(1)))
+    net = {(n["ip"], n["kind"], n["host"]) for n in D.get("net", [])}
+    check("FS01 address and gateway learned from its registry (10.10.1.30, gateway 10.10.1.1)", {("10.10.1.30", "own", "FS01"), ("10.10.1.1", "gateway", "FS01")} <= net, str(net))
+    smbc = find(r="SMB-CLIENT", h="WS02")
+    check("SMB share reconnects aggregated per day and type, with the share as target, and not drawn as movement",
+          len(smbc) == 2 and all(f.get("cnt") == 4 and f.get("tg") == "\\\\10.10.1.30\\Public" and not f.get("me") for f in smbc)
+          and not [e for e in D["edges"] if e["s"] == "host:WS02" and e["t"] in ("host:FS01", "ip:10.10.1.30") and e["m"] == "SMB"], json.dumps(smbc)[:300])
     # -- noise suppression
     check("machine-account logons not reported as lateral movement", not [f for f in F if f.get("r", "").startswith("SEC-4624") and f.get("u", "").endswith("$")])
     check("machine-account logons counted as skipped noise", D["meta"]["machine_logons"] > 0)
@@ -162,6 +175,7 @@ def main():
     # -- self-contained html
     html = open(os.path.join(a.out, "report.html"), encoding="utf-8").read()
     ext = re.findall(r'(?:src|href)\s*=\s*["\'](?:https?:)?//', html)
+    check("HTML report contains the forensic report export", "function expBuild" in html and "function openExport" in html)
     check("HTML report has no external resources", not ext and "__DATA__" not in html, str(ext[:3]))
 
     width = max(len(n) for n, _, _ in results)

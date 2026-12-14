@@ -1,0 +1,82 @@
+name: Release
+
+# Pushing a tag such as v2.1.0 builds, tests and publishes the GitHub release with
+# LateralTrace.exe and SHA256SUMS.txt. The tag must match the version in Cargo.toml,
+# and the release notes are the matching "## x.y.z" section of CHANGELOG.md.
+# Run it by hand (workflow_dispatch) to rebuild an existing tag's assets.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish, e.g. v2.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') { throw "Not a version tag: $env:TAG" }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$ver" -ne $env:TAG) { throw "Tag $env:TAG does not match the Cargo.toml version $ver" }
+
+      - name: Install Rust (stable-x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -vV
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and test
+        shell: powershell
+        run: .\build.ps1 -Test
+
+      - name: Checksums and release notes
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash release/LateralTrace.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  LateralTrace.exe" | Set-Content -Encoding ascii -NoNewline release/SHA256SUMS.txt
+          $ver = $env:TAG.Substring(1)
+          $lines = Get-Content CHANGELOG.md
+          $start = [Array]::FindIndex($lines, [Predicate[string]] { param($l) $l -match "^##\s+\[?$([regex]::Escape($ver))\]?(\s|$)" })
+          $notes = if ($start -ge 0) {
+            $end = [Array]::FindIndex($lines, $start + 1, [Predicate[string]] { param($l) $l -match '^##\s' })
+            if ($end -lt 0) { $end = $lines.Length }
+            ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
+          } else { "LateralTrace $env:TAG" }
+          $notes += "`n`n### Download`n`n**LateralTrace.exe**: one file for Windows 10 / 11 x64, no installation and no runtime needed.`n`nSHA-256: ``$h```n`nCheck it with ``Get-FileHash .\LateralTrace.exe -Algorithm SHA256``."
+          Set-Content -Path release/NOTES.md -Value $notes -Encoding utf8
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG release/LateralTrace.exe release/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $env:TAG release/LateralTrace.exe release/SHA256SUMS.txt --title "LateralTrace $($env:TAG.Substring(1))" --notes-file release/NOTES.md --verify-tag
+          }
+          if ($LASTEXITCODE) { throw "gh release failed" }

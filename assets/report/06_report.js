@@ -204,7 +204,12 @@ function chainCard(c, k) {
   return h + `</div>`;
 }
 function recommendations(st) {
-  const cats = new Set(F.filter(f => f.s >= 2).map(f => f.c)), ms = new Set(st.lm.map(e => e.m));
+  return `<div class="recos">${recoList(st).map(r => `<div class="reco"><h4><span class="icchip" style="background:${rgba(r[1], .1)};color:${r[1]};width:30px;height:30px">${ico(r[0])}</span>${esc(r[2])}</h4><p>${r[3]}</p></div>`).join("")}</div>`;
+}
+/* [icon, colour, title, html text]; st needs reached, accts, lm (reportStats or the export's own stats) and st.F (findings in scope) */
+function recoList(st) {
+  const FF = st.F || F;
+  const cats = new Set(FF.filter(f => f.s >= 2).map(f => f.c)), ms = new Set(st.lm.map(e => e.m));
   const R = [];
   const hosts = [...st.reached].map(nodeLabel);
   R.push(["shield", "#e11d48", "Contain the hosts on the path", `Isolate or closely monitor ${hosts.length ? esc(sentenceList(hosts, 6)) : "the affected hosts"}, and collect memory and full disk images before rebuilding them.`]);
@@ -218,7 +223,7 @@ function recommendations(st) {
   if (cats.has("account") || cats.has("task")) R.push(["user", "#a855f7", "Remove persistence", "Review every account, group membership, service and scheduled task created in this timeline, and remove those without an owner."]);
   if (cats.has("evasion") || cats.has("defense")) R.push(["eye", "#06b6d4", "Protect the logs", "Forward event logs to central storage, alert on 1102 / 104 and on audit-policy changes, and treat the gaps here as possible deliberate deletion."]);
   R.push(["search", "#475569", "Hunt for the same pattern", "Search other hosts for the accounts, source addresses and tools in this report. Hosts without a loaded timeline are only seen through other hosts' evidence."]);
-  return `<div class="recos">${R.map(r => `<div class="reco"><h4><span class="icchip" style="background:${rgba(r[1], .1)};color:${r[1]};width:30px;height:30px">${ico(r[0])}</span>${esc(r[2])}</h4><p>${r[3]}</p></div>`).join("")}</div>`;
+  return R;
 }
 
 function stepHtml(s, total) {
@@ -275,20 +280,21 @@ INIT.report = function () {
   const S = REPORT.steps = buildSteps(), C = REPORT.chapters = buildChapters(S);
   const fa = D.first && byId.get(D.first.id);
   const hostsSeen = new Set(HOSTS.map(h => h.name)).size;
-  const title = st.lm.length ? `Lateral movement across ${plural(st.reached.size, "host")}${st.a !== Infinity && st.b > st.a ? " in " + fmtDur(st.b - st.a) : ""}` : (F.length ? "Remote access review" : "No lateral movement found");
+  const title = st.lm.length ? `Lateral movement across ${plural(st.reached.size, "host")}${st.a !== Infinity && st.b > st.a ? (st.b - st.a > 60 * 864e8 ? " over " : " in ") + spanText(st.b - st.a) : ""}` : (F.length ? "Remote access review" : "No lateral movement found");
   const statCard = (ic, col, v, l, s) => `<div class="stat"><div class="icchip" style="background:${rgba(col, .1)};color:${col}">${ico(ic)}</div><div class="v">${v}</div><div class="l">${l}</div><div class="s" title="${esc(s)}">${esc(s)}</div></div>`;
   let h = `<div class="hero" id="r-hero"><div class="top"><div>
       <div class="eyebrow"><span class="pulse"></span>Incident report · ${esc(CASE || "Lateral movement analysis")}</div>
       <h1>${esc(title)}</h1>
       <p class="lead">${heroLead(st)}</p>
       <div class="metarow"><span>${ico("clock")} Times in <b>${esc(TZ.label())}</b></span><span>${ico("db")} <b>${num(m.rows)}</b> timeline rows from <b>${plural(FILES.length, "file")}</b></span><span>${ico("host")} <b>${num(hostsSeen)}</b> hosts seen</span><span>${ico("report")} Generated <b>${esc(fmtTs(m.generated, "dthm"))}</b> by ${esc(m.tool || "LateralTrace")} ${esc(m.version || "")}</span></div>
+      <div class="heroacts"><button class="btn pri" data-export>${ico("print")} Export forensic report</button><span class="small muted">Print-ready report with evidence references, IOCs and ATT&amp;CK mapping (HTML or PDF)</span></div>
     </div><div class="art">${heroArt()}</div></div>
     <div class="stats">
       ${statCard("host", "#e11d48", num(st.reached.size), "Hosts reached", `of ${num(NODE.size)} nodes in the graph`)}
       ${statCard("route", "#4f46e5", num(st.lm.length), "Lateral movements", st.failOnly ? `+${num(st.failOnly)} failed-only paths` : `${(D.chains || []).length} multi-hop chain(s)`)}
       ${statCard("user", "#d97706", num(st.accts.length), "Accounts used", `${(D.accounts || []).filter(a => a.admin).length} with admin logons`)}
       ${statCard("target", "#9333ea", num(st.tech.size), "ATT&CK techniques", `across ${plural(st.tac.size, "tactic")}`)}
-      ${statCard("clock", "#0891b2", st.a !== Infinity ? esc(fmtDur(Math.max(0, st.b - st.a)) || "0 s") : "–", "Attack window", st.a !== Infinity ? `${fmtTs(st.a, "dm")} → ${fmtTs(st.b, "dm")}` : "no timestamps")}
+      ${statCard("clock", "#0891b2", st.a !== Infinity ? esc(spanText(Math.max(0, st.b - st.a)) || "0 s") : "–", "Attack window", st.a !== Infinity ? `${fmtTs(st.a, "dm")} → ${fmtTs(st.b, "dm")}` : "no timestamps")}
       ${statCard("alert", "#dc2626", num(st.sc[4] + st.sc[3]), "Critical + high", `${num(st.sc[4])} critical · ${num(st.sc[2])} medium`)}
     </div></div>`;
 
@@ -352,6 +358,7 @@ INIT.report = function () {
       <div class="glance"><div class="card"><h5>Inputs</h5>${FILES.slice(0, 8).map(fi => `<div class="small" style="margin-bottom:6px"><b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="tiny muted">${esc(fi.format)} · ${num(fi.rows)} rows · host ${esc(fi.host)}</div></div>`).join("")}${FILES.length > 8 ? `<div class="tiny muted">+${FILES.length - 8} more</div>` : ""}</div></div></div></div>`;
 
   el.innerHTML = h;
+  $("[data-export]", el).onclick = openExport;
   el.querySelectorAll("[data-host]").forEach(r => r.onclick = () => { HOSTS_FOCUS = r.dataset.host; show("hosts"); });
   el.querySelectorAll("[data-acct]").forEach(r => r.onclick = () => openAccount(r.dataset.acct));
   el.querySelectorAll("[data-edge-tl]").forEach(a => a.onclick = ev => { ev.preventDefault(); const e = EDGE.get(+a.dataset.edgeTl); gotoTimeline({ids: e.f || [], label: `${nodeLabel(e.s)} → ${nodeLabel(e.t)} (${e.m})`}); });

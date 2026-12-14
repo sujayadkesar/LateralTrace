@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.0
+
+### Forensic report export
+- **New:** *Forensic report* builds a print-ready A4 document (HTML, or PDF through the browser's print dialog). It has a cover, document control and contents, then an executive summary, scope and evidence items, methodology, key findings with their evidence, the attack path, a timeline of significant events, hosts, accounts, indicators of compromise, ATT&CK mapping, recommendations, limitations, the rules that fired and an evidence index. You can set the title, case, analyst, organisation, classification, sections, timeline detail and scope (all findings or the current filters).
+
+### Analysis
+- **Duplicate event-log records:** newer plaso versions write every evtx record twice (Creation Time and Content Modification Time). Each record is now counted once; before, every count was doubled.
+- **A host's own address and gateway:** the interface configuration in the SYSTEM hive (`Tcpip\Parameters\Interfaces`) maps a host's static or DHCP address to the host and labels its default gateway. Events from a host's own address are no longer drawn as coming from an unknown machine.
+- **DHCP addresses** seen with several names over time are resolved per event, when the names seen within 12 hours agree.
+- **WinRM 91:** the client address and account in the resource URI (`… (DOMAIN\user clientIP: a.b.c.d)`) now give the hop its source and account; a shell from `::1` is reported as local.
+- **Brute force:** a success after a burst must be for one of the accounts that were tried (or any account when spraying). Bursts from a gateway or a shared address are graded one level lower.
+- **SMB client:** share paths are read from both `\\server\share` and `\server\share` renderings; connectivity events (30804–30808) are named precisely, aggregated per share and day, and kept out of the movement graph. On busy file-server clients this removes most of the finding volume without losing any count.
+- Detail texts that contain times now say they are UTC.
+
+### Report
+- **Video recording** shows what it is doing: *Preparing the video encoder* with a timer, then the elapsed time, hop, time left and size while recording, then *Finishing the video file*, and finally the file name and size.
+- **Calendar:** month and year pickers (years show their number of findings) and year-step buttons, so you no longer click month by month across years.
+- Long attack windows are written as days, months or years instead of thousands of hours.
+
+### Build
+- GitHub Actions: every push and pull request is built and tested on Windows; pushing a `v*` tag publishes the release with `LateralTrace.exe` and `SHA256SUMS.txt`.
+
 ## 2.0.0
 
 ### Report

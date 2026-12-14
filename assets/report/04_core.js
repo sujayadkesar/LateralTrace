@@ -27,6 +27,15 @@ function fmtDur(us) {
   const d = Math.floor(h / 24); h %= 24;
   return d + " d" + (h ? " " + h + " h" : "");
 }
+/* a long span in words for headlines: "2 h 12 min", "12 days", "5 months", "about 10 years" */
+function spanText(us) {
+  const d = us / 864e8;
+  if (!(d >= 0)) return "";
+  if (d < 2) return fmtDur(us);
+  if (d < 60) return Math.round(d) + " days";
+  if (d < 730) return Math.round(d / 30.44) + " months";
+  return "about " + Math.round(d / 365.25) + " years";
+}
 const BUS = (function () { const L = {}; return {on(e, f) { (L[e] = L[e] || []).push(f); }, emit(e, a) { (L[e] || []).forEach(f => f(a)); }}; })();
 function debounce(fn, ms) { let t; return function () { const a = arguments; clearTimeout(t); t = setTimeout(() => fn.apply(null, a), ms); }; }
 function toast(msg, ms) { const t = $("#toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", ms || 2600); }
@@ -336,9 +345,20 @@ function openCalendar(anchor, opts) {
       <div class="legend" style="margin:0 0 0 auto">fewer <i style="background:rgba(79,70,229,.12)"></i><i style="background:rgba(79,70,229,.35)"></i><i style="background:rgba(79,70,229,.6)"></i> more</div>
       <button class="btn" id="cclr">Clear</button><button class="btn pri" id="capply">Apply</button></div>`);
   const kdate = k => { const d = new Date(k * 864e5); return d.getUTCDate() + " " + MON[d.getUTCMonth()] + " " + d.getUTCFullYear(); };
+  // findings per year and per month, for the month / year pickers
+  const ycnt = new Map(), mcnt = new Map();
+  cnt.forEach((c, k) => { const d = new Date(k * 864e5), y = d.getUTCFullYear(), ym = y * 12 + d.getUTCMonth(); ycnt.set(y, (ycnt.get(y) || 0) + c); mcnt.set(ym, (mcnt.get(ym) || 0) + c); });
+  const y0 = new Date(kmin * 864e5).getUTCFullYear(), y1 = new Date(kmax * 864e5).getUTCFullYear();
+  function pickers(y, m) {
+    const ys = []; for (let i = Math.min(y0, y) - 1; i <= Math.max(y1, y) + 1; i++) ys.push(i);
+    return `<select data-sel="m" title="Month">${MON.map((n, i) => `<option value="${i}"${i === m ? " selected" : ""}>${n}${mcnt.get(y * 12 + i) ? " •" : ""}</option>`).join("")}</select>` +
+      `<select data-sel="y" title="Year (number of findings)">${ys.map(i => `<option value="${i}"${i === y ? " selected" : ""}>${i}${ycnt.get(i) ? " (" + num(ycnt.get(i)) + ")" : ""}</option>`).join("")}</select>`;
+  }
   function month(el, y, m) {
     const first = Date.UTC(y, m, 1) / 864e5, days = new Date(Date.UTC(y, m + 1, 0)).getUTCDate(), lead = (new Date(first * 864e5).getUTCDay() + 6) % 7;
-    let h = `<div class="mh"><button data-nav="-1"${el.id === "cm0" ? "" : ' style="visibility:hidden"'}>‹</button><span>${MON[m]} ${y}</span><button data-nav="1"${el.id === "cm1" ? "" : ' style="visibility:hidden"'}>›</button></div><div class="grid">` +
+    const first0 = el.id === "cm0";
+    let h = `<div class="mh"><button data-nav="${first0 ? -12 : 1}" title="${first0 ? "Previous year" : "Next month"}"${first0 ? ' class="yr"' : ' style="visibility:hidden"'}>«</button><button data-nav="-1" title="Previous month"${first0 ? "" : ' style="visibility:hidden"'}>‹</button>` +
+      `<span>${first0 ? pickers(y, m) : MON[m] + " " + y}</span><button data-nav="1" title="Next month"${first0 ? ' style="visibility:hidden"' : ""}>›</button><button data-nav="12" title="Next year"${first0 ? ' style="visibility:hidden"' : ' class="yr"'}>»</button></div><div class="grid">` +
       ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(w => `<div class="wd">${w}</div>`).join("");
     for (let i = 0; i < lead; i++) h += `<div></div>`;
     const lo = a, hi = b != null ? b : a;
@@ -367,6 +387,12 @@ function openCalendar(anchor, opts) {
       else { a = dayKey(P[1][0]); b = dayKey(P[1][1]); $("#cta", pop).value = P[1][0] === P[1][1] ? "00:00" : fmtTs(P[1][0], "hm"); $("#ctb", pop).value = P[1][0] === P[1][1] ? "23:59" : fmtTs(P[1][1] + 6e7, "hm"); }
       const d = new Date(a * 864e5); vy = d.getUTCFullYear(); vm = d.getUTCMonth(); render();
     }
+  });
+  pop.addEventListener("change", e => {
+    const sl = e.target.closest("[data-sel]");
+    if (!sl) return;
+    if (sl.dataset.sel === "m") vm = +sl.value; else vy = +sl.value;
+    render();
   });
   $("#cclr", pop).onclick = () => { FS.from = FS.to = null; closePop(); filterChanged(); };
   $("#capply", pop).onclick = () => {
@@ -632,8 +658,9 @@ function show(v) {
   if (v !== "report") window.scrollTo(0, 0);
 }
 function buildNav() {
-  $("#nav").innerHTML = VIEWS.map(([g, L]) => `<div class="grp">${g}</div>` + L.map(([id, nm, ic, n]) => `<button data-v="${id}">${ico(ic)}<span>${esc(nm)}</span>${n ? `<span class="cnt">${num(n())}</span>` : ""}</button>`).join("")).join("");
-  $("#nav").addEventListener("click", e => { const b = e.target.closest("button"); if (b) show(b.dataset.v); });
+  $("#nav").innerHTML = VIEWS.map(([g, L]) => `<div class="grp">${g}</div>` + L.map(([id, nm, ic, n]) => `<button data-v="${id}">${ico(ic)}<span>${esc(nm)}</span>${n ? `<span class="cnt">${num(n())}</span>` : ""}</button>`).join("")).join("") +
+    `<div class="grp">Export</div><button data-x="export" title="Build a print-ready forensic report (HTML / PDF)">${ico("print")}<span>Forensic report</span></button>`;
+  $("#nav").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.x === "export") { openExport(); return; } show(b.dataset.v); });
 }
 BUS.on("filter", () => { for (const v of FILTERED) if (inited[v]) dirty[v] = true; if (FILTERED.has(CUR) && dirty[CUR]) { dirty[CUR] = false; (RENDER[CUR] || INIT[CUR])(); } });
 BUS.on("tz", () => {
