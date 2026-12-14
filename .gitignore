@@ -1,0 +1,6 @@
+/target/
+/release/
+/testdata/out/
+/testdata/scenario/
+__pycache__/
+*.pyc

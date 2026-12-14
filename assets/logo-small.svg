@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- simplified mark for 16-48 px icon sizes -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#312e81"/>
+      <stop offset="1" stop-color="#6d5cf6"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#bg)"/>
+  <rect x="17" y="14" width="30" height="23" rx="2.5" fill="#0b1020" stroke="#e0e7ff" stroke-width="3"/>
+  <g fill="#38bdf8"><rect x="23.5" y="18.5" width="7.5" height="6.5"/><rect x="33" y="18.5" width="7.5" height="6.5"/><rect x="23.5" y="27" width="7.5" height="6.5"/><rect x="33" y="27" width="7.5" height="6.5"/></g>
+  <path d="M12 40 H52 L49 45 H15 Z" fill="#e0e7ff"/>
+  <path d="M3 25.5 H10" stroke="#fb7185" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M9 20.5 L15 25.5 L9 30.5 Z" fill="#fb7185"/>
+  <path d="M49 21 L56 14" stroke="#67e8f9" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M52.5 9.5 L61 7.5 L59 16 Z" fill="#67e8f9"/>
+  <path d="M49 31 L56 38" stroke="#67e8f9" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M52.5 42.5 L61 44.5 L59 36 Z" fill="#67e8f9"/>
+</svg>

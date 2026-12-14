@@ -1,0 +1,306 @@
+//! Report generation: serialises the analysis to JSON and embeds it in the
+//! self-contained HTML template (no external resources).
+
+use crate::correlate::Analysis;
+use crate::kb;
+use crate::model::*;
+use crate::story::{self, Seg};
+use crate::util::*;
+use std::collections::BTreeSet;
+
+/// The report app is kept in parts (markup, style, scripts) and joined at compile time.
+const TEMPLATE: &str = concat!(
+    include_str!("../assets/report/01_head.html"),
+    include_str!("../assets/report/02_style.css"),
+    include_str!("../assets/report/03_body.html"),
+    include_str!("../assets/report/04_core.js"),
+    include_str!("../assets/report/05_canvas.js"),
+    include_str!("../assets/report/06_report.js"),
+    include_str!("../assets/report/07_graph.js"),
+    include_str!("../assets/report/08_views.js"),
+    include_str!("../assets/report/09_main.js"),
+    include_str!("../assets/report/10_tail.html"),
+);
+
+pub struct Meta {
+    pub case: String,
+    pub generated: i64,
+    pub version: &'static str,
+    pub elapsed: f64,
+    pub command: String,
+}
+
+fn finding_json(j: &mut Jw, f: &Finding) {
+    j.obj();
+    j.ki("i", f.id as i64);
+    j.ki("t", f.ts);
+    if f.last_ts != f.ts && f.last_ts != NO_TS {
+        j.ki("t2", f.last_ts);
+    }
+    j.ks("c", f.cat.code()).ks("r", f.rule).ks("n", &f.title).ki("s", f.sev as i64).ks("d", f.dir.code());
+    j.ks("h", &f.host);
+    if f.host_from_file {
+        j.kb("hf", true);
+    }
+    j.ks("si", &f.src_ip).ks("sh", &f.src_host).ks("di", &f.dst_ip).ks("dh", &f.dst_host);
+    j.ks("u", &f.user).ks("dm", &f.domain);
+    if f.logon_type > 0 {
+        j.ki("ty", f.logon_type as i64);
+    }
+    if f.logon_id != 0 {
+        j.ks("lid", &format!("0x{:x}", f.logon_id));
+    }
+    j.ks("p", &f.process).ks("cl", &f.cmdline);
+    if f.eid > 0 {
+        j.ki("e", f.eid as i64);
+    }
+    j.ks("pv", &f.provider).ks("o", f.outcome.code()).ks("st", &f.status).ks("au", &f.auth).ks("tg", &f.target).ks("x", &f.detail);
+    if !f.reasons.is_empty() {
+        j.str_arr("why", &f.reasons);
+    }
+    if !f.mitre.is_empty() {
+        j.str_arr("m", &f.mitre);
+    }
+    j.ks("me", f.method);
+    if f.session >= 0 {
+        j.ki("ses", f.session);
+    }
+    if f.inferred {
+        j.kb("inf", true);
+    }
+    if !f.related.is_empty() {
+        j.int_arr("rel", &f.related);
+    }
+    if !f.tags.is_empty() {
+        j.str_arr("tags", &f.tags);
+    }
+    if f.count > 1 {
+        j.ki("cnt", f.count as i64);
+    }
+    j.key("ev").obj();
+    j.ki("f", f.ev.file as i64).ki("row", f.ev.row as i64).ki("line", f.ev.line as i64);
+    j.ks("ls", &f.ev.log_source).ks("art", &f.ev.artifact).ks("par", &f.ev.parser).ks("tsd", &f.ev.ts_desc);
+    j.key("raw").arr();
+    for (k, v) in &f.ev.raw {
+        j.arr().str(k).str(&truncate(v, 20000)).end_arr();
+    }
+    j.end_arr();
+    j.end_obj();
+    if !f.extra_refs.is_empty() {
+        j.key("xr").arr();
+        for (fi, row, line, ts) in &f.extra_refs {
+            j.arr().int(*fi as i64).int(*row as i64).int(*line as i64).int(*ts).end_arr();
+        }
+        j.end_arr();
+    }
+    j.end_obj();
+}
+
+pub fn build_json(a: &Analysis, meta: &Meta) -> String {
+    let (paras, key) = story::build(a);
+    let mut j = Jw::new();
+    j.obj();
+    // meta
+    j.key("meta").obj();
+    j.ks("tool", "LateralTrace").ks("version", meta.version).ks("case", &meta.case).ki("generated", meta.generated);
+    j.key("elapsed").float(meta.elapsed);
+    j.ks("command", &meta.command);
+    j.ki("rows", a.rows as i64).ki("min", a.min_ts).ki("max", a.max_ts).ki("machine_logons", a.machine_logons as i64);
+    j.end_obj();
+    // categories
+    j.key("cats").arr();
+    for c in Cat::ALL {
+        j.obj().ks("code", c.code()).ks("name", c.name()).end_obj();
+    }
+    j.end_arr();
+    // rules
+    j.key("rules").arr();
+    for r in kb::RULES {
+        j.obj().ks("id", r.id).ks("title", r.title).ks("logic", r.logic).ks("refs", r.refs).end_obj();
+    }
+    j.end_arr();
+    // mitre
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    for f in &a.findings {
+        for m in &f.mitre {
+            used.insert(m);
+        }
+    }
+    j.key("mitre").obj();
+    for m in &used {
+        let m: &str = m;
+        let (n, t) = kb::mitre_info(m);
+        j.key(m).arr().str(if n.is_empty() { m } else { n }).str(if t.is_empty() { "Other" } else { t }).end_arr();
+    }
+    j.end_obj();
+    j.str_arr("tactics", kb::TACTIC_ORDER);
+    // files
+    j.key("files").arr();
+    for f in &a.files {
+        j.obj();
+        j.ks("path", &f.path).ks("format", &f.format).ki("size", f.size as i64).ki("rows", f.rows as i64).ki("cand", f.candidates as i64).ki("findings", f.findings as i64);
+        j.ki("errors", f.errors as i64).ks("first_error", &f.first_error).key("sec").float(f.seconds);
+        j.ks("host", &f.host).ks("host_source", &f.host_source).ki("min", f.min_ts).ki("max", f.max_ts);
+        j.str_arr("warnings", &f.warnings);
+        j.end_obj();
+    }
+    j.end_arr();
+    // findings
+    j.key("f").arr();
+    for f in &a.findings {
+        if !f.lite {
+            finding_json(&mut j, f);
+        }
+    }
+    j.end_arr();
+    // edges
+    j.key("edges").arr();
+    for e in &a.edges {
+        j.obj();
+        j.ki("id", e.id as i64).ks("s", &e.src).ks("t", &e.dst).ks("m", e.method).ki("ok", e.n_ok as i64).ki("fail", e.n_fail as i64).ki("oth", e.n_other as i64);
+        j.ki("first", e.first).ki("last", e.last).ki("sev", e.sev as i64).kb("inf", e.inferred_only);
+        j.key("users").arr();
+        for (u, n) in e.users.iter().take(50) {
+            j.arr().str(u).int(*n as i64).end_arr();
+        }
+        j.end_arr();
+        j.int_arr("f", &e.fids);
+        j.key("ts").arr();
+        for (t, _) in e.ok_times.iter().take(3000) {
+            j.int(*t);
+        }
+        j.end_arr();
+        j.end_obj();
+    }
+    j.end_arr();
+    // nodes
+    j.key("nodes").arr();
+    for n in &a.nodes {
+        j.obj();
+        j.ks("id", &n.id).ks("label", &n.label).ks("kind", n.kind).kb("ext", n.external).ki("first", n.first).ki("last", n.last).ki("sev", n.sev as i64).ki("nf", n.findings as i64);
+        j.str_arr("roles", &n.roles.iter().collect::<Vec<_>>());
+        j.str_arr("aliases", &n.aliases.iter().collect::<Vec<_>>());
+        j.end_obj();
+    }
+    j.end_arr();
+    // sessions
+    j.key("sessions").arr();
+    for s in &a.sessions {
+        if s.events.len() <= 1 && s.procs.is_empty() && !s.admin && a.findings[s.logon_fid as usize].lite {
+            continue;
+        }
+        j.obj();
+        j.ki("id", s.id as i64).ks("h", &s.host).ks("lid", &format!("0x{:x}", s.logon_id)).ks("u", &s.user).ks("dm", &s.domain).ks("si", &s.src_ip).ks("sh", &s.src_host);
+        j.ki("ty", s.logon_type as i64).ks("k", s.kind).ki("start", s.start).ki("end", s.end).kb("admin", s.admin).ki("lf", s.logon_fid as i64);
+        let ev: Vec<u32> = s.events.iter().copied().filter(|&i| !a.findings[i as usize].lite).take(500).collect();
+        j.int_arr("ev", &ev);
+        j.int_arr("pr", &s.procs);
+        j.end_obj();
+    }
+    j.end_arr();
+    // hosts
+    j.key("hosts").arr();
+    for h in &a.hosts {
+        j.obj();
+        j.ks("name", &h.name).ki("first", h.first).ki("last", h.last);
+        j.str_arr("aliases", &h.aliases.iter().collect::<Vec<_>>());
+        j.str_arr("roles", &h.roles.iter().collect::<Vec<_>>());
+        for (k, m) in [("ins", &h.in_sources), ("outs", &h.out_targets), ("inm", &h.in_methods), ("outm", &h.out_methods), ("acc", &h.accounts)] {
+            j.key(k).arr();
+            let mut v: Vec<_> = m.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            for (n, c) in v.into_iter().take(60) {
+                j.arr().str(n).int(*c as i64).end_arr();
+            }
+            j.end_arr();
+        }
+        j.key("sev").arr();
+        for c in h.sev_counts {
+            j.int(c as i64);
+        }
+        j.end_arr();
+        let files: Vec<u32> = h.files.iter().copied().collect();
+        j.int_arr("files", &files);
+        j.int_arr("top", &h.top);
+        j.end_obj();
+    }
+    j.end_arr();
+    // accounts
+    j.key("accounts").arr();
+    for x in &a.accounts {
+        j.obj();
+        j.ks("name", &x.name).ki("first", x.first).ki("last", x.last).ki("ok", x.ok as i64).ki("fail", x.fail as i64).kb("admin", x.admin).kb("created", x.created).kb("priv", x.priv_group).ki("sev", x.sev as i64);
+        for (k, m) in [("hosts", &x.hosts), ("srcs", &x.sources), ("meth", &x.methods)] {
+            j.key(k).arr();
+            for (n, c) in m.iter().take(60) {
+                j.arr().str(n).int(*c as i64).end_arr();
+            }
+            j.end_arr();
+        }
+        j.int_arr("sample", &x.sample);
+        j.end_obj();
+    }
+    j.end_arr();
+    // resolutions
+    j.key("res").arr();
+    for r in &a.resolutions {
+        j.obj().ks("ip", &r.ip);
+        j.key("names").arr();
+        for (n, c) in &r.names {
+            j.arr().str(n).int(*c as i64).end_arr();
+        }
+        j.end_arr();
+        j.int_arr("refs", &r.refs);
+        j.end_obj();
+    }
+    j.end_arr();
+    // chains
+    j.key("chains").arr();
+    for c in &a.chains {
+        j.obj().ki("score", c.score).key("steps").arr();
+        for s in &c.steps {
+            j.obj().ki("e", s.edge as i64).ki("t", s.ts).ki("f", s.fid as i64).end_obj();
+        }
+        j.end_arr().end_obj();
+    }
+    j.end_arr();
+    // story
+    j.key("story").arr();
+    for p in &paras {
+        j.obj().ks("head", p.head).ks("kind", p.kind).key("segs").arr();
+        for s in &p.segs {
+            match s {
+                Seg::T(t) => {
+                    j.obj().ks("t", t).end_obj();
+                }
+                Seg::B(t) => {
+                    j.obj().ks("b", t).end_obj();
+                }
+                Seg::R(id, t) => {
+                    j.obj().ki("r", *id as i64).ks("t", t).end_obj();
+                }
+            }
+        }
+        j.end_arr().end_obj();
+    }
+    j.end_arr();
+    j.int_arr("key", &key);
+    if let Some((id, label)) = a.first_access {
+        j.key("first").obj().ki("id", id as i64).ks("label", label).end_obj();
+    }
+    j.str_arr("warnings", &a.warnings);
+    j.key("caps").arr();
+    for (r, k, t) in &a.caps {
+        j.arr().str(r).int(*k as i64).int(*t as i64).end_arr();
+    }
+    j.end_arr();
+    j.end_obj();
+    j.s
+}
+
+pub fn render(a: &Analysis, meta: &Meta) -> String {
+    let data = build_json(a, meta);
+    let title = if meta.case.is_empty() { "LateralTrace report".to_string() } else { format!("LateralTrace — {}", meta.case) };
+    let title_html = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    TEMPLATE.replacen("__TITLE__", &title_html, 1).replacen("\"__DATA__\"", &data, 1)
+}

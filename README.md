@@ -1,0 +1,288 @@
+<p align="center">
+  <img src="docs/images/logo.png" width="128" alt="LateralTrace logo">
+</p>
+
+<h1 align="center">LateralTrace</h1>
+
+<p align="center">
+  <b>Follow an intruder from host to host in your plaso timelines.</b><br>
+  Remote access and lateral movement analysis for Windows and Linux. One exe, nothing to install, and one offline HTML report.
+</p>
+
+<p align="center">
+  <a href="https://github.com/sujayadkesar/LateralTrace/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/sujayadkesar/LateralTrace?label=release&color=4f46e5"></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0ea5e9">
+  <img alt="No dependencies" src="https://img.shields.io/badge/runtime-none%20(single%20exe)-22c55e">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-64748b"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sujayadkesar/LateralTrace/releases/latest/download/LateralTrace.exe"><b>⬇ Download LateralTrace.exe</b></a>
+  &nbsp;·&nbsp; <a href="docs/sample-report.html">Sample report</a>
+  &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
+  &nbsp;·&nbsp; <a href="#what-it-detects">What it detects</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/report-hero.png" alt="LateralTrace incident report" width="900">
+</p>
+
+LateralTrace reads the timelines that [plaso](https://github.com/log2timeline/plaso) produces: one host or a whole incident at once. It finds every way in and every way out: RDP, SSH, SMB and admin shares, PsExec, WMI, WinRM, scheduled tasks, remote-access tools, tunnels and stolen credentials. It then links those hops into the attacker's path across the network.
+
+The result is a single HTML report that tells the story of the intrusion. Every sentence links to the timeline row that proves it.
+
+## Highlights
+
+- **A report that reads like an incident write-up.** It opens with the headline, key numbers and an executive summary. Then comes a scroll-driven story: a fixed visual on the left replays the attack while the clock ticks forward, and the narrative on the right walks through each step with its evidence and how to detect it.
+- **An attack flow you can follow.** Hosts are laid out left to right in the order they were reached, and time runs downwards. Every arrow is one hop: who went where, how, with which account, and when. Inbound and outbound are always clear.
+- **A propagation map**, from entry points to each further hop. Double-click any host to see only what came in (left) and what went out (right).
+- **Replay and export.** You can play the intrusion back at up to 8× speed, filter by method (RDP, SSH, SMB, PsExec, WinRM and more), and save the playback as an **MP4/WebM video** or the view as a PNG.
+- **Filters that apply everywhere:**
+  - a calendar date and time range;
+  - account and host checklists ("everything except these two");
+  - a severity filter and full-text search;
+  - Excel-style sort and filter on every column.
+
+  Category counts follow the filters, and *Clear all filters* resets everything.
+- **Any time zone.** Show every timestamp in UTC, IST, your local zone or any IANA zone. The report converts everything, including the calendar, the charts and the exports.
+- **Evidence first.** Click any finding to see the source file, row and line, the plaso parser, the original fields, and the rule that flagged it with its references.
+- **Deterministic.** The same input always gives the same findings, IDs, chains and story. Conclusions come from documented rules applied to concrete rows, not from statistics.
+- **Fast and self-contained:**
+  - a native 3 MB exe for Windows 10/11 x64 that uses only system DLLs;
+  - streams millions of rows on every core;
+  - runs fully offline;
+  - the report has no CDN or network access, so it works from a USB stick and can be archived with the case.
+
+## Quick start
+
+1. **Download** [`LateralTrace.exe`](https://github.com/sujayadkesar/LateralTrace/releases/latest/download/LateralTrace.exe) from the [latest release](https://github.com/sujayadkesar/LateralTrace/releases/latest). No installer is needed.
+2. **Create timelines** with plaso, one per host or all together (see the table below).
+3. **Run** `LateralTrace.exe`, drag the timelines or a folder onto the window, and click **Analyze**.
+4. Click **Open report**.
+
+<p align="center"><img src="docs/images/gui.png" alt="LateralTrace window" width="560"></p>
+
+For scripts, the same exe also has a command line:
+
+```powershell
+LateralTrace.exe analyze -o C:\Cases\IR-42\report.html --case "IR-42" C:\Cases\IR-42\timelines
+```
+
+> **Windows SmartScreen.** The exe is not code-signed, so on first run SmartScreen may say *"Windows protected your PC"*. Choose *More info → Run anyway*. You can check the download against the SHA-256 published with each release:
+> ```powershell
+> Get-FileHash .\LateralTrace.exe -Algorithm SHA256
+> ```
+
+## Inputs
+
+| Format | How to produce it | Notes |
+|---|---|---|
+| `.plaso` storage | `log2timeline.py --storage-file host.plaso image.E01` | Read directly by a built-in read-only SQLite reader. Supports the current and the legacy layout. |
+| psort **dynamic** CSV | `psort.py -o dynamic -w host.csv host.plaso` | Default fields are enough. Extra fields such as `--additional_fields event_identifier,source_name,strings,xml_string` are used when present. |
+| psort **l2tcsv** | `psort.py -o l2tcsv -w host.csv host.plaso` | Export with psort's default UTC output time zone (see [Time zones](#time-zones)). |
+| psort **json_line** | `psort.py -o json_line -w host.jsonl host.plaso` | Full event attributes, including `strings` and `xml_string`. |
+
+You can load any number of files or folders; folders are searched recursively. Each file's host is taken from, in order of preference:
+
+1. the most frequent event-log `Computer` value;
+2. the most frequent plaso `hostname` value;
+3. the file name (for example `FS01_dynamic.csv`).
+
+You can force it with `--host file=HOST`.
+
+## The report
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/report-story.png" alt="Scroll-driven attack story"><br><b>The story.</b> Chapters group the intrusion into phases. As you scroll, the stage on the left replays each hop and the clock follows.</td>
+<td width="50%"><img src="docs/images/attack-flow.png" alt="Attack flow"><br><b>Attack flow.</b> One lane per host in order of compromise, with time running downwards. Each hop shows its method, account and event count. You can play it back and record it to video.</td>
+</tr>
+<tr>
+<td><img src="docs/images/propagation-map.png" alt="Propagation map"><br><b>Propagation map.</b> Entry points come first, then each further hop. A focus mode shows one host's inbound and outbound connections side by side.</td>
+<td><img src="docs/images/timeline.png" alt="Timeline"><br><b>Timeline.</b> Every finding in one virtual table that handles millions of rows. It has a time histogram with a drag-to-select range, Excel-style column filters, and CSV/JSON export of exactly what is shown.</td>
+</tr>
+</table>
+
+The report has these views:
+
+- **Incident report:**
+  - the headline, key numbers and executive summary;
+  - the attack path as chain cards;
+  - the scroll-driven story;
+  - key findings, hosts and accounts;
+  - recommendations.
+- **Attack flow** and **Propagation map:** playback, method filter, *Attack path* / *All hops*, failed-only and inferred hops, PNG and video export.
+- **Timeline**, **Categories** (one card per technique family; counts follow the filters), **Hosts** (inbound and outbound peers per host), **Accounts**, **Sessions** (logon sessions joined on host and Logon ID) and **ATT&CK** (observed techniques by tactic).
+- **Sources & method:**
+  - input files and how their times were read;
+  - warnings and caps;
+  - how IPs were resolved to hosts;
+  - the full rule catalogue with logic and references.
+
+You can try it with [`docs/sample-report.html`](docs/sample-report.html): download the file and open it in any modern browser. It comes from the synthetic five-host scenario in `testdata/`.
+
+## Time zones
+
+**What plaso gives you:** plaso stores every timestamp in UTC. psort writes UTC unless you pass `--output_time_zone`.
+
+- **json_line and `.plaso`:** timestamps are UTC microseconds.
+- **Dynamic CSV:** the `datetime` column is ISO 8601 with an explicit offset, so any output zone is converted correctly.
+- **l2tcsv:** has separate `date`, `time` and `timezone` columns. LateralTrace reads it as UTC, so export l2tcsv with the default UTC zone.
+
+**What LateralTrace does:** it normalises everything to UTC internally. The report opens in UTC. The **Show times in** menu (bottom left) switches the whole report to another zone and converts every view: the story, both graphs, the tables, the calendar, the histograms and the CSV/JSON exports. The zones offered are:
+
+- UTC, your browser's local zone and India (IST);
+- the main European, Middle-East, Asian, Australian and American zones;
+- any IANA zone you type in.
+
+The choice is remembered in that browser. Daylight-saving changes are handled for each timestamp.
+
+## Command line
+
+```
+LateralTrace.exe                       start the graphical interface
+LateralTrace.exe analyze [options] <input>...
+
+  -o, --output <file.html>     report path (default: LateralTrace_report.html)
+      --case <name>            case name shown in the report
+      --host <file>=<HOST>     force the host name of one input file
+      --json <file.json>       also write the analysis data as JSON
+      --max-per-rule <n>       keep at most n low/info findings per rule (default 20000;
+                               medium+ and findings referenced by others are always kept)
+      --chain-window <hours>   a pivot-chain hop must follow the previous hop within this
+                               many hours (default 24; 0 = no limit)
+      --threads <n>            parser worker threads (default: CPU count)
+  -q, --quiet                  no progress output
+  -h, --help                   this help
+  -V, --version                version
+```
+
+## What it detects
+
+Every finding is mapped to MITRE ATT&CK. The rule catalogue in the report (*Sources & method*) documents the logic and references of each rule.
+
+| Route | Evidence |
+|---|---|
+| **RDP (inbound)** | 4624 type 10/12/7 (and NLA type 3), 4625, 4778/4779, LSM 21/22/23/24/25/39/40, RCM 1149, RdpCoreTS 131/140, Restricted Admin logons |
+| **RDP (outbound)** | RDPClient/ClientActiveXCore 1024/1102/1029, 4648 `TERMSRV/`, Terminal Server Client MRU and `UsernameHint`, `Default.rdp`, bitmap cache, mstsc prefetch, Jump Lists, LNK files |
+| **SSH** | Windows OpenSSH (event 4), Linux auth.log/secure/journal (Accepted/Failed/Invalid/PAM), plaso `syslog:ssh:*`, utmp/wtmp/btmp, ssh/scp/sftp/plink/PuTTY/WinSCP client traces, known_hosts, authorized_keys |
+| **SMB / shares** | 5140/5145 (admin shares, executable writes to `ADMIN$`/`C$`, named pipes svcctl, atsvc, winreg, samr/lsarpc and the pipes of common remote-execution tools), SMBClient/SMBServer, `net use`, MountPoints2 / Map Network Drive MRU |
+| **PsExec & clones** | 7045/4697 PSEXESVC and Impacket-style random services, `%COMSPEC%` services, PsExec pipes, prefetch, Sysinternals `EulaAccepted` |
+| **WMI** | WmiPrvSE children, `wmic /node:`, WMI-Activity 5858/5860/5861 (permanent event consumers) |
+| **WinRM / PowerShell remoting** | WSMan 6/91/169, wsmprovhost children, `Enter-PSSession`/`Invoke-Command`, 4103/4104 and classic 400/800 with offensive content |
+| **Scheduled tasks, DCOM, remote registry** | 4698–4702, TaskScheduler 106/140/141/200/201 (short-lived tasks are correlated), `schtasks /s`, MMC20/ShellWindows/Excel DCOM, `reg /s`, winreg pipe |
+| **Credentials** | 4768/4769/4771/4776/4648/4672, Kerberoasting bursts (RC4), AS-REP roasting, pass-the-hash patterns (NTLM KeyLength 0, logon type 9), NTLMv1, brute force and spraying with "success after brute force", lockouts, LSASS access (Sysmon 10), credential-dumping tools, DCSync (4662), SAM/NTDS access |
+| **Accounts** | 4720/4722/4724/4738, group additions 4728/4732/4756 (privileged groups raise severity) |
+| **Remote-access tools** | AnyDesk, TeamViewer (connection logs), ScreenConnect, Splashtop, RustDesk, Atera, NetSupport, LogMeIn, VNC and more (about 120 tools in the knowledge base) |
+| **VPN / tunnels** | RasClient/RemoteAccess, AnyConnect, OpenVPN, WireGuard; ngrok, cloudflared, chisel, frp, plink -R, netsh portproxy |
+| **Tool transfer & exfiltration** | executables written over SMB, certutil/bitsadmin/curl downloads, rclone/MEGAsync, scp to external hosts |
+| **Defence evasion** | 1102/104 log clearing, `wevtutil cl`, `Clear-EventLog`, firewall/RDP/WDigest/LocalAccountTokenFilterPolicy changes, Defender exclusions |
+| **Sysmon** | 1, 3, 8, 10, 11, 12–14, 17/18 |
+
+### How the findings are correlated
+
+- **Logon sessions** are joined on (host, Logon ID):
+  - 4624 logons, 4672 admin rights and 4634/4647 logoffs;
+  - the processes and share accesses inside the session.
+
+  A process started inside a remote session is reported as remote execution.
+- **IP → host** attribution comes only from events that carry both an IP and a workstation name. Ambiguous IPs are never merged.
+- **Accounts** are normalised to `DOMAIN\user`. A bare user name is matched to the account only when one domain-qualified match exists.
+- **Execution source:** a service, task or WMI execution that has no source is linked to the network logon that preceded it within 120 s. These links are marked *inferred*.
+- **Brute force** is at least 10 failures with no gap longer than 5 minutes. **Spraying** is at least 5 accounts. Both are checked for success within the next 60 minutes.
+- **Kerberoasting** is at least 3 RC4 service tickets for different services within 60 minutes.
+- **Pivot chains** only follow hops forward in time, from where the attacker arrived to where they went next. Each hop must come within the chain window (24 h by default).
+- **First access** is chosen in this order, and the report states which rule was used:
+  1. the earliest successful inbound access from a public IP;
+  2. otherwise, the first step of the longest chain;
+  3. otherwise, the earliest medium-or-higher inbound access.
+- **Implausible timestamps** (before 1995, or more than a year after the analysis) are reported and left out of time ranges.
+
+Very noisy low and info rules are capped deterministically, keeping the earliest. Every medium-or-higher finding is always embedded, and so is every finding that a session, chain or other finding references. The caps are listed in the report.
+
+## Performance
+
+On a 12-core machine, the five-host scenario scaled with `--noise 400000` takes **2.4 s**. That is 2,000,114 rows (780 MB) across dynamic CSV, l2tcsv, json_line and `.plaso`. It gives the same 119 findings as the small scenario. Files are streamed through a keyword pre-filter and a worker pool, so memory stays low however large the input.
+
+## Building from source
+
+LateralTrace builds with the Rust GNU toolchain, so Visual Studio is not needed.
+
+1. Install Rust: run the installer from <https://rustup.rs> with
+   ```powershell
+   rustup-init.exe -y --default-toolchain stable-x86_64-pc-windows-gnu --profile minimal
+   ```
+2. Build:
+   ```powershell
+   .\build.ps1          # writes release\LateralTrace.exe
+   .\build.ps1 -Test    # also runs the unit tests and the end-to-end scenario (needs Python 3)
+   ```
+
+After building, the script checks that the exe imports only DLLs that ship with every Windows 10/11 installation. `build.rs` embeds the icon, version information and manifest without an external resource compiler. The report is a self-contained web app in `assets/report/`, compiled into the exe.
+
+## Tests
+
+- **`cargo test`** covers time parsing, IP and host normalisation, the plaso evtx message, strings and XML parsers, and the Sysmon schema alignment.
+- **`testdata/gen_testdata.py`** writes a synthetic five-host intrusion in all four input formats. It includes:
+  - an SSH brute force;
+  - RDP password spraying;
+  - LSASS dumping, PsExec, Kerberoasting, WinRM and DCSync;
+  - a new domain admin and an encoded-PowerShell scheduled task;
+  - log clearing, TeamViewer, rclone and a chisel tunnel.
+
+  Benign noise is mixed in, including machine-account logons that must be ignored.
+- **`testdata/verify_report.py`** runs the analyser twice and makes 56 checks:
+  - every detection and edge;
+  - first access and the `203.0.113.45 → WS01 → FS01 → DC01` pivot chain;
+  - host and account summaries, story references and evidence;
+  - run-to-run determinism;
+  - that the HTML has no external resources.
+
+### Antivirus note
+
+The detection rules contain the command-line strings of attack tools, so a signature engine can mistake the analyzer for the tool it detects. Every release build is scanned with Microsoft Defender before it is published. If your antivirus flags a build, please report it as a false positive and open an issue.
+
+## Limitations
+
+- A timeline only contains what was logged, retained and parsed. When there is no finding, that does not prove there was no activity.
+- In dynamic and l2tcsv output, event messages come from plaso's formatter. The `Strings: [...]` list is parsed by position, using the documented EventData order for each event ID. When `xml_string` is available (json_line, `.plaso` or additional fields), names are read from the XML instead.
+- Artefacts without a host field (registry, prefetch, file system) are attributed to the host of their timeline file.
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| `src/main.rs` | command line and the shared analysis pipeline |
+| `src/gui.rs` | Win32 GUI (windows-sys, no framework) |
+| `src/input.rs` | format detection, streaming readers, worker pool |
+| `src/sqlite.rs` | read-only SQLite B-tree reader for `.plaso` |
+| `src/evtx.rs` | plaso evtx message, strings and XML parsing; EventData templates |
+| `src/rules.rs` | detection rules |
+| `src/kb.rs` | knowledge base: tools, pipes, status codes, ATT&CK, rule catalogue |
+| `src/correlate.rs` | sessions, brute force, Kerberoasting, inference, graph, chains, summaries |
+| `src/story.rs` | deterministic narrative |
+| `src/report.rs` | report data serialisation |
+| `assets/report/` | the offline report app (HTML, CSS, JavaScript; no external libraries) |
+| `build.rs` | embeds the icon, version information and manifest |
+| `tools/make_icon.py` | renders `assets/logo.svg` into `assets/LateralTrace.ico` |
+| `testdata/` | synthetic scenario generator and end-to-end verification |
+
+## Credits
+
+LateralTrace is written from scratch. The report's interface, graphs and animations use no third-party code. The exe is built from these Rust crates:
+
+| Crate | Used for | License |
+|---|---|---|
+| [csv](https://github.com/BurntSushi/rust-csv) | reading psort CSV output | MIT or Unlicense |
+| [serde_json](https://github.com/serde-rs/json) | reading json_line timelines and plaso event data | MIT or Apache-2.0 |
+| [memchr](https://github.com/BurntSushi/memchr) | fast byte searching while streaming | MIT or Unlicense |
+| [aho-corasick](https://github.com/BurntSushi/aho-corasick) | keyword pre-filter for timeline rows | MIT or Unlicense |
+| [regex](https://github.com/rust-lang/regex) | rule patterns | MIT or Apache-2.0 |
+| [miniz_oxide](https://github.com/Frommi/miniz_oxide) | zlib-compressed event data in `.plaso` files | MIT, Zlib or Apache-2.0 |
+| [windows-sys](https://github.com/microsoft/windows-rs) | Win32 API bindings for the GUI | MIT or Apache-2.0 |
+
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists every crate compiled into the exe, including the ones these crates depend on, and the statically linked MinGW-w64 runtime.
+
+## License
+
+[MIT](LICENSE)
