@@ -19,7 +19,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (stable-x86_64-pc-windows-gnu)
         shell: pwsh
@@ -28,12 +28,12 @@ jobs:
           rustup default stable-x86_64-pc-windows-gnu
           rustc -vV
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Cache cargo registry and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -54,7 +54,7 @@ jobs:
           "$h  LateralTrace.exe" | Set-Content -Encoding ascii -NoNewline release/SHA256SUMS.txt
           "### LateralTrace.exe`n`nSHA-256: ``$h``" >> $env:GITHUB_STEP_SUMMARY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: LateralTrace-${{ github.sha }}
           path: |

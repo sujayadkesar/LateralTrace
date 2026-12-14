@@ -335,8 +335,9 @@ function expBuild(o) {
     <div class="cfoot">Generated with ${esc(META.tool || "LateralTrace")} ${esc(META.version || "")} from plaso timelines. Distribution is limited to the recipients named by the case owner.</div></div>`;
   const control = `<section class="ctl"><h1>Document control</h1><table class="narrow"><tr><th>Version</th><th>Date</th><th>Author</th><th>Change</th></tr><tr><td>1.0</td><td>${T(gen, "dmy")}</td><td>${esc(o.author || "–")}</td><td>Initial report</td></tr></table>
     <h2>Contents</h2><ol class="toc">${toc.map(t => `<li${t[1] ? "" : ' class="app"'}><a href="#s-${t[0]}">${t[1] ? `<span>${t[1]}</span>` : ""}${esc(t[2])}</a></li>`).join("")}</ol></section>`;
-  const footL = `${o.caseRef || CASE || "LateralTrace report"} · ${o.cls}`.replace(/["\\]/g, "");
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(o.title)}${o.caseRef ? " – " + esc(o.caseRef) : ""}</title><style>${EXP_CSS.replace("__FOOT__", footL).replace("__CLS__", String(o.cls).replace(/["\\]/g, ""))}</style></head><body>
+  // the footer is a CSS string: drop quotes, backslashes and line breaks
+  const footL = `${o.caseRef || CASE || "LateralTrace report"} · ${o.cls}`.replace(/["\\\r\n<>]/g, " ");
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(o.title)}${o.caseRef ? " – " + esc(o.caseRef) : ""}</title><style>${EXP_CSS.replace("__FOOT__", () => footL).replace("__CLS__", () => String(o.cls).replace(/["\\<>]/g, ""))}</style></head><body>
 <div class="bar"><b>${esc(o.title)}</b><span>${esc(o.cls)}</span><button onclick="window.print()">Print / Save as PDF</button></div>
 <main>${cover}${control}${body}</main></body></html>`;
 }
