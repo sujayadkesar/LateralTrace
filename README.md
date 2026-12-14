@@ -19,8 +19,14 @@
 <p align="center">
   <a href="https://github.com/sujayadkesar/LateralTrace/releases/latest/download/LateralTrace.exe"><b>⬇ Download LateralTrace.exe</b></a>
   &nbsp;·&nbsp; <a href="docs/sample-report.html">Sample report</a>
+  &nbsp;·&nbsp; <a href="docs/media/lateraltrace-demo.mp4">▶ Demo video</a>
   &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
   &nbsp;·&nbsp; <a href="#what-it-detects">What it detects</a>
+</p>
+
+<p align="center">
+  <a href="docs/media/lateraltrace-demo.mp4"><img src="docs/media/lateraltrace-preview.gif" alt="LateralTrace demo: an intrusion spreading from host to host, up to the domain controller" width="900"></a><br>
+  <a href="docs/media/lateraltrace-demo.mp4"><b>▶ Watch the 90-second demo</b></a> (with sound)
 </p>
 
 <p align="center">
