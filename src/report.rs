@@ -143,6 +143,18 @@ pub fn build_json(a: &Analysis, meta: &Meta) -> String {
         j.ki("errors", f.errors as i64).ks("first_error", &f.first_error).key("sec").float(f.seconds);
         j.ks("host", &f.host).ks("host_source", &f.host_source).ki("min", f.min_ts).ki("max", f.max_ts);
         j.str_arr("warnings", &f.warnings);
+        if !f.logs.is_empty() {
+            // [name, size, records, recovered, damaged records, damaged chunks, first, last]
+            j.key("logs").arr();
+            for l in &f.logs {
+                j.arr();
+                j.str(&l.name);
+                j.int(l.size as i64).int(l.records as i64).int(l.recovered as i64).int(l.errors as i64).int(l.bad_chunks as i64);
+                j.int(if l.records > 0 && l.min_ts != i64::MAX { l.min_ts } else { 0 }).int(if l.records > 0 && l.max_ts != i64::MIN { l.max_ts } else { 0 });
+                j.end_arr();
+            }
+            j.end_arr();
+        }
         j.end_obj();
     }
     j.end_arr();

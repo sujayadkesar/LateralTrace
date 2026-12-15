@@ -254,9 +254,22 @@ pub fn logon_type_name(t: u8) -> &'static str {
     }
 }
 
+/// Hex code in one spelling: lowercase, no leading zeros ("0x00000018" and
+/// "0x18" are the same code; plaso pads, Windows does not).
+pub fn canon_hex(code: &str) -> String {
+    let t = code.trim().to_ascii_lowercase();
+    match t.strip_prefix("0x") {
+        Some(h) if !h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            let h = h.trim_start_matches('0');
+            format!("0x{}", if h.is_empty() { "0" } else { h })
+        }
+        _ => t,
+    }
+}
+
 /// NTSTATUS codes seen in 4625 / 4776 and SMB events.
 pub fn ntstatus(code: &str) -> &'static str {
-    match code.trim().to_ascii_lowercase().as_str() {
+    match canon_hex(code).as_str() {
         "0xc000006a" => "bad password",
         "0xc0000064" => "unknown user name",
         "0xc000006d" => "bad user name or password",
@@ -283,7 +296,7 @@ pub fn ntstatus(code: &str) -> &'static str {
 
 /// Kerberos result codes (4768 / 4769 / 4771).
 pub fn kerb_status(code: &str) -> &'static str {
-    match code.trim().to_ascii_lowercase().as_str() {
+    match canon_hex(code).as_str() {
         "0x0" => "success",
         "0x6" => "unknown principal (user does not exist)",
         "0x7" => "unknown server principal",
@@ -301,7 +314,7 @@ pub fn kerb_status(code: &str) -> &'static str {
 }
 
 pub fn kerb_enc(code: &str) -> &'static str {
-    match code.trim().to_ascii_lowercase().as_str() {
+    match canon_hex(code).as_str() {
         "0x1" => "DES-CBC-CRC",
         "0x3" => "DES-CBC-MD5",
         "0x11" => "AES128",

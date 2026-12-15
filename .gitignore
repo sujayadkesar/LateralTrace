@@ -4,3 +4,4 @@
 /testdata/scenario/
 __pycache__/
 *.pyc
+/testdata/scenario_evtx/

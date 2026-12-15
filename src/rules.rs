@@ -31,6 +31,8 @@ pub struct Out {
     pub machine_logons: u64,
     /// rows whose timestamp is outside the plausible range (see `plausible_ts`)
     pub ts_outliers: u64,
+    /// per-file statistics of natively read .evtx files
+    pub evtx_logs: HashMap<String, LogPart>,
 }
 
 impl Out {
@@ -42,6 +44,9 @@ impl Out {
         self.netcfg.extend(o.netcfg);
         for (k, v) in o.host_counts {
             *self.host_counts.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in o.evtx_logs {
+            self.evtx_logs.entry(k.clone()).or_insert_with(|| LogPart::new(&k)).merge(&v);
         }
         for (k, v) in o.sys_host_counts {
             *self.sys_host_counts.entry(k).or_insert(0) += v;
@@ -647,7 +652,7 @@ impl Engine {
                 let status = e.f("Status");
                 let enc = e.f("TicketEncryptionType");
                 let ip = norm_ip(e.f("IpAddress"));
-                let ok = status.trim().eq_ignore_ascii_case("0x0") || status.trim() == "0";
+                let ok = zero_status(status);
                 let mut f = if ok {
                     let mut f = self.mk(rec, Some(e), Cat::Kerberos, "SEC-4768", "Kerberos TGT issued (4768)", SEV_INFO, Dir::In).mitre(&["T1078"]);
                     if enc.trim().eq_ignore_ascii_case("0x17") {
@@ -663,7 +668,7 @@ impl Engine {
                     f.outcome = Outcome::Ok;
                     f
                 } else {
-                    let mut f = self.mk(rec, Some(e), Cat::Kerberos, "SEC-4768", format!("Kerberos TGT request failed: {}", nz(kb::kerb_status(status), status)), SEV_LOW, Dir::In).mitre(&["T1110"]);
+                    let mut f = self.mk(rec, Some(e), Cat::Kerberos, "SEC-4768", format!("Kerberos TGT request failed: {}", code_label(kb::kerb_status(status), status)), SEV_LOW, Dir::In).mitre(&["T1110"]);
                     f.outcome = Outcome::Fail;
                     f
                 };
@@ -682,7 +687,7 @@ impl Engine {
                     return;
                 }
                 let status = e.f("Status");
-                let ok = status.trim().eq_ignore_ascii_case("0x0") || status.trim() == "0";
+                let ok = zero_status(status);
                 if !ok {
                     return;
                 }
@@ -715,7 +720,7 @@ impl Engine {
                     return;
                 }
                 let status = e.f("Status");
-                let mut f = self.mk(rec, Some(e), Cat::Kerberos, "SEC-4771", format!("Kerberos pre-authentication failed: {}", nz(kb::kerb_status(status), status)), SEV_LOW, Dir::In).mitre(&["T1110"]);
+                let mut f = self.mk(rec, Some(e), Cat::Kerberos, "SEC-4771", format!("Kerberos pre-authentication failed: {}", code_label(kb::kerb_status(status), status)), SEV_LOW, Dir::In).mitre(&["T1110"]);
                 f.user = user.to_string();
                 f.src_ip = norm_ip(e.f("IpAddress"));
                 f.status = status.to_string();
@@ -728,8 +733,8 @@ impl Engine {
                     return;
                 }
                 let status = e.f("Status");
-                let ok = status.trim().eq_ignore_ascii_case("0x0") || status.trim() == "0";
-                let title = if ok { "NTLM credential validation succeeded (4776)".to_string() } else { format!("NTLM credential validation failed: {}", nz(kb::ntstatus(status), status)) };
+                let ok = zero_status(status);
+                let title = if ok { "NTLM credential validation succeeded (4776)".to_string() } else { format!("NTLM credential validation failed: {}", code_label(kb::ntstatus(status), status)) };
                 let mut f = self.mk(rec, Some(e), Cat::Ntlm, "SEC-4776", title, if ok { SEV_INFO } else { SEV_LOW }, Dir::In).mitre(&[if ok { "T1078" } else { "T1110" }]);
                 f.user = user.to_string();
                 f.src_host = norm_host(e.f("Workstation"));
@@ -1053,9 +1058,9 @@ impl Engine {
         let why = {
             let a = kb::ntstatus(sub);
             if !a.is_empty() && a != "success" {
-                a
+                a.to_string()
             } else {
-                nz(kb::ntstatus(status), status)
+                code_label(kb::ntstatus(status), status)
             }
         };
         let (cat, method) = if lt == 10 { (Cat::Rdp, "RDP") } else if lt == 3 && remote { (Cat::Auth, "Network logon") } else { (Cat::Auth, "") };
@@ -1066,7 +1071,7 @@ impl Engine {
         f.user = user.to_string();
         f.domain = e.f("TargetDomainName").to_string();
         f.logon_type = lt;
-        f.status = if sub.is_empty() || sub == "0x0" { status.to_string() } else { format!("{} / {}", status, sub) };
+        f.status = if sub.is_empty() || zero_status(sub) { status.to_string() } else { format!("{} / {}", status, sub) };
         f.auth = format!("{} / {}", e.f("AuthenticationPackageName").trim(), e.f("LogonProcessName").trim());
         f.process = e.f("ProcessName").to_string();
         f.outcome = Outcome::Fail;
@@ -2493,6 +2498,25 @@ impl Engine {
 // helpers
 // ---------------------------------------------------------------------------
 
+/// NTSTATUS / Kerberos status of zero (success), however it is rendered:
+/// "0x0" by Windows and the native reader, "0x00000000" by plaso, "0" in text.
+pub(crate) fn zero_status(s: &str) -> bool {
+    let t = s.trim();
+    match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(h) => !h.is_empty() && h.bytes().all(|c| c == b'0'),
+        None => t == "0",
+    }
+}
+
+/// Description of a status code, or the code itself in its canonical spelling.
+fn code_label(desc: &str, code: &str) -> String {
+    if desc.is_empty() {
+        kb::canon_hex(code)
+    } else {
+        desc.to_string()
+    }
+}
+
 fn nz<'a>(a: &'a str, b: &'a str) -> &'a str {
     if a.is_empty() {
         b
@@ -2655,4 +2679,19 @@ pub(crate) fn interface_ips(text: &str) -> Vec<(&'static str, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn status_codes() {
+        assert!(zero_status("0x0") && zero_status("0x00000000") && zero_status(" 0 "));
+        assert!(!zero_status("0xc000006a") && !zero_status("0x") && !zero_status(""));
+        assert_eq!(kb::canon_hex("0x00000018"), "0x18");
+        assert_eq!(kb::canon_hex("0xC000006A"), "0xc000006a");
+        assert_eq!(kb::kerb_status("0x00000018"), kb::kerb_status("0x18"));
+        assert_eq!(kb::ntstatus("0xC000006A"), "bad password");
+        assert_eq!(code_label("", "0x00000044"), "0x44");
+    }
 }

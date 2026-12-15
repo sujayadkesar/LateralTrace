@@ -9,11 +9,13 @@
 
 mod correlate;
 mod evtx;
+mod evtxfile;
 #[cfg(windows)]
 mod gui;
 mod input;
 mod kb;
 mod model;
+mod regf;
 mod report;
 mod rules;
 mod sqlite;
@@ -84,9 +86,9 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
     prog.set_stage("Collecting input files");
     let files = input::expand_inputs(&cfg.inputs);
     if files.is_empty() {
-        return Err("No input files found (expected psort dynamic/l2tcsv CSV, json_line JSONL or .plaso storage files).".into());
+        return Err("No input files found (expected psort dynamic/l2tcsv CSV, json_line JSONL, .plaso storage files or Windows .evtx event logs).".into());
     }
-    let total: u64 = files.iter().map(|p| util::file_size(p)).sum();
+    let total: u64 = files.iter().map(|p| input::input_size(p)).sum();
     prog.bytes_total.store(total.max(1), Ordering::Relaxed);
     prog.bytes_done.store(0, Ordering::Relaxed);
     prog.rows.store(0, Ordering::Relaxed);
@@ -214,16 +216,23 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
     })
 }
 
-const HELP: &str = "LateralTrace - remote access & lateral movement analyzer for plaso timelines
+const HELP: &str = "LateralTrace - remote access & lateral movement analyzer for plaso timelines and Windows event logs
 
 USAGE
   LateralTrace.exe                       start the graphical interface
   LateralTrace.exe analyze [options] <input>...
+  LateralTrace.exe evtx-xml <file.evtx>  print every record of an event log as XML, one per line,
+                                         as the native reader renders it (recovered records are
+                                         prefixed with <!-- recovered -->)
 
 INPUTS
   psort dynamic CSV, psort l2tcsv, psort json_line (JSONL) and .plaso storage
-  files. Folders are searched recursively. Several hosts can be analysed
-  together to reconstruct cross-host pivot chains.
+  files, and Windows event logs (.evtx) read natively, without plaso: give a
+  winevt\\Logs folder (or a single .evtx). Each folder that holds .evtx files is
+  analysed as one host; if the triage copy also holds the SYSTEM hive
+  (…\\System32\\config\\SYSTEM) the host's own IP addresses are read from it.
+  Folders are searched recursively. Several hosts can be analysed together to
+  reconstruct cross-host pivot chains.
 
 OPTIONS
   -o, --output <file.html>     report path (default: LateralTrace_report.html)
@@ -384,5 +393,51 @@ fn main() {
             return;
         }
     }
+    if args[1] == "evtx-xml" {
+        std::process::exit(evtx_xml(&args[2..]));
+    }
     std::process::exit(cli(args));
+}
+
+/// `evtx-xml <file.evtx>`: print every record as Windows-style XML, one per line
+/// (carved records are marked), to check what the native reader sees.
+fn evtx_xml(args: &[String]) -> i32 {
+    use std::io::Write;
+    let Some(path) = args.first() else {
+        eprintln!("usage: LateralTrace.exe evtx-xml <file.evtx>");
+        return 2;
+    };
+    let mut f = match evtxfile::EvtxFile::open(std::path::Path::new(path)) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{}: {}", path, e);
+            return 1;
+        }
+    };
+    let so = std::io::stdout();
+    let mut o = std::io::BufWriter::new(so.lock());
+    let (mut n, mut errs) = (0u64, 0u64);
+    let mut buf = Vec::new();
+    let last = f.chunks + u64::from(f.partial >= 512);
+    for i in 0..last {
+        let read = if i < f.chunks { f.read_chunk(i, &mut buf) } else { f.read_partial(&mut buf) };
+        if let Err(e) = read {
+            eprintln!("{}", e);
+            break;
+        }
+        let c = evtxfile::parse_chunk(&buf, true);
+        errs += c.errors as u64;
+        if !c.first_error.is_empty() {
+            eprintln!("chunk {}: {} error(s), first: {}", i, c.errors, c.first_error);
+        }
+        for r in &c.records {
+            n += 1;
+            // one record per line: line breaks inside values become character references
+            let x = r.xml.replace('\r', "&#13;").replace('\n', "&#10;");
+            let _ = writeln!(o, "{}{}", if r.recovered { "<!-- recovered -->" } else { "" }, x);
+        }
+    }
+    let _ = o.flush();
+    eprintln!("{} record(s), {} error(s)", n, errs);
+    i32::from(errs > 0)
 }

@@ -316,6 +316,84 @@ pub fn parse_xml(xml: &str, e: &mut Evtx) {
     }
 }
 
+/// Record view from natively rendered event XML (see `evtxfile`): named fields
+/// from the XML, plus every `<Data>` value in order (empty ones included) as the
+/// positional strings, matching plaso's `strings` attribute.
+pub fn from_native(xml: &str) -> Evtx {
+    let mut e = Evtx::default();
+    parse_xml(xml, &mut e);
+    e.strings = data_values(xml);
+    e.finalize();
+    e
+}
+
+/// `<EventData>` `<Data>` values in document order (self-closing = empty), or the
+/// leaf values of `<UserData>` when there is no EventData.
+pub fn data_values(xml: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(ed) = xml.find("<EventData") {
+        let body = &xml[ed..];
+        let body = &body[..body.find("</EventData>").unwrap_or(body.len())];
+        let mut rest = body;
+        while let Some(p) = rest.find("<Data") {
+            let r = &rest[p + 5..];
+            // `<DataX` is another element
+            if !r.starts_with(' ') && !r.starts_with('>') && !r.starts_with('/') {
+                rest = r;
+                continue;
+            }
+            let Some(gt) = r.find('>') else { break };
+            if r[..gt].ends_with('/') {
+                v.push(String::new());
+                rest = &r[gt + 1..];
+                continue;
+            }
+            let b = &r[gt + 1..];
+            let end = b.find("</Data>").unwrap_or(b.len());
+            v.push(xml_unescape(&b[..end]));
+            rest = &b[end..];
+        }
+        return v;
+    }
+    if let Some(p) = xml.find("<UserData>") {
+        let ud = &xml[p + 10..];
+        let ud = &ud[..ud.find("</UserData>").unwrap_or(ud.len())];
+        let mut r = ud;
+        let mut depth = 0usize;
+        while let Some(lt) = r.find('<') {
+            let after = &r[lt + 1..];
+            let Some(gt) = after.find('>') else { break };
+            let tag = &after[..gt];
+            if tag.starts_with('/') {
+                depth = depth.saturating_sub(1);
+                r = &after[gt + 1..];
+                continue;
+            }
+            let content = &after[gt + 1..];
+            if tag.ends_with('/') {
+                if depth >= 1 {
+                    v.push(String::new());
+                }
+                r = content;
+                continue;
+            }
+            let name = tag.split_whitespace().next().unwrap_or("");
+            let close = format!("</{}>", name);
+            match content.find('<') {
+                Some(np) if content[np..].starts_with(&close) && depth >= 1 => {
+                    v.push(xml_unescape(content[..np].trim()));
+                    r = &content[np + close.len()..];
+                }
+                _ => {
+                    depth += 1;
+                    r = content;
+                }
+            }
+        }
+    }
+    v
+}
+
 /// Positional EventData templates (order of <Data> elements == order of strings).
 pub fn field_names(provider: &str, eid: u32) -> &'static [&'static str] {
     const SEC_4624: &[&str] = &[
@@ -636,6 +714,19 @@ mod tests {
         let (v, n) = parse_pylist("['S-1-5-18', 'A\\\\B', \"it's\", None] tail");
         assert_eq!(v, vec!["S-1-5-18", "A\\B", "it's", ""]);
         assert_eq!(&"['S-1-5-18', 'A\\\\B', \"it's\", None] tail"[n..], " tail");
+    }
+    #[test]
+    fn native_values() {
+        let x = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>4624</EventID><EventRecordID>7</EventRecordID><Channel>Security</Channel><Computer>WS1.corp.local</Computer><Security/></System><EventData><Data Name='TargetUserName'>bob</Data><Data Name='Empty'></Data><Data Name='Gone'/><Data Name='IpAddress'>10.0.0.5</Data><Data Name='Cmd'>a &amp; b</Data></EventData></Event>";
+        let e = from_native(x);
+        assert_eq!(e.eid, 4624);
+        assert_eq!(e.record, "7");
+        assert_eq!(e.f("IpAddress"), "10.0.0.5");
+        assert_eq!(e.strings, vec!["bob", "", "", "10.0.0.5", "a & b"]);
+        let u = "<Event><System><EventID>21</EventID></System><UserData><EventXML xmlns='Event_NS'><User>CORP\\amy</User><SessionID>3</SessionID><Address>10.1.1.9</Address><Empty/></EventXML></UserData></Event>";
+        let e = from_native(u);
+        assert_eq!(e.strings, vec!["CORP\\amy", "3", "10.1.1.9", ""]);
+        assert_eq!(e.f("Address"), "10.1.1.9");
     }
     #[test]
     fn msg() {

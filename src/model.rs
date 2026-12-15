@@ -376,4 +376,37 @@ pub struct FileInfo {
     pub min_ts: i64,
     pub max_ts: i64,
     pub warnings: Vec<String>,
+    /// Event log files of a native EVTX input (empty for plaso timelines).
+    pub logs: Vec<LogPart>,
+}
+
+/// Parse statistics of one .evtx file read natively.
+#[derive(Clone, Debug)]
+pub struct LogPart {
+    pub name: String,
+    pub size: u64,
+    pub records: u64,
+    pub recovered: u64,
+    pub errors: u64,
+    pub bad_chunks: u64,
+    pub first_error: String,
+    pub min_ts: i64,
+    pub max_ts: i64,
+}
+
+impl LogPart {
+    pub fn new(name: &str) -> LogPart {
+        LogPart { name: name.to_string(), size: 0, records: 0, recovered: 0, errors: 0, bad_chunks: 0, first_error: String::new(), min_ts: i64::MAX, max_ts: i64::MIN }
+    }
+    pub fn merge(&mut self, o: &LogPart) {
+        self.records += o.records;
+        self.recovered += o.recovered;
+        self.errors += o.errors;
+        self.bad_chunks += o.bad_chunks;
+        if self.first_error.is_empty() {
+            self.first_error = o.first_error.clone();
+        }
+        self.min_ts = self.min_ts.min(o.min_ts);
+        self.max_ts = self.max_ts.max(o.max_ts);
+    }
 }

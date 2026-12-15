@@ -5,7 +5,7 @@
 <h1 align="center">LateralTrace</h1>
 
 <p align="center">
-  <b>Follow an intruder from host to host in your plaso timelines.</b><br>
+  <b>Follow an intruder from host to host in your plaso timelines or straight from Windows event logs.</b><br>
   Remote access and lateral movement analysis for Windows and Linux. One exe, nothing to install, and one offline HTML report.
 </p>
 
@@ -33,7 +33,7 @@
   <img src="docs/images/report-hero.png" alt="LateralTrace incident report" width="900">
 </p>
 
-LateralTrace reads the timelines that [plaso](https://github.com/log2timeline/plaso) produces: one host or a whole incident at once. It finds every way in and every way out: RDP, SSH, SMB and admin shares, PsExec, WMI, WinRM, scheduled tasks, remote-access tools, tunnels and stolen credentials. It then links those hops into the attacker's path across the network.
+LateralTrace reads the timelines that [plaso](https://github.com/log2timeline/plaso) produces, or a host's Windows event logs (`.evtx`) directly, without plaso: one host or a whole incident at once. It finds every way in and every way out: RDP, SSH, SMB and admin shares, PsExec, WMI, WinRM, scheduled tasks, remote-access tools, tunnels and stolen credentials. It then links those hops into the attacker's path across the network.
 
 The result is a single HTML report that tells the story of the intrusion. Every sentence links to the timeline row that proves it.
 
@@ -52,7 +52,8 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 
   Category counts follow the filters, and *Clear all filters* resets everything.
 - **Any time zone.** Show every timestamp in UTC, IST, your local zone or any IANA zone. The report converts everything, including the calendar, the charts and the exports.
-- **Evidence first.** Click any finding to see the source file, row and line, the plaso parser, the original fields, and the rule that flagged it with its references.
+- **Event logs in seconds.** Point it at a triage collection's `winevt\Logs` folder and it reads the `.evtx` files itself: no plaso run first. Records left in unused space by a cleared or overwritten log are recovered and marked as such.
+- **Evidence first.** Click any finding to see the source file, row and line (or event log and record), the parser, the original fields, and the rule that flagged it with its references.
 - **Deterministic.** The same input always gives the same findings, IDs, chains and story. Conclusions come from documented rules applied to concrete rows, not from statistics.
 - **Fast and self-contained:**
   - a native 3 MB exe for Windows 10/11 x64 that uses only system DLLs;
@@ -63,8 +64,8 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 ## Quick start
 
 1. **Download** [`LateralTrace.exe`](https://github.com/sujayadkesar/LateralTrace/releases/latest/download/LateralTrace.exe) from the [latest release](https://github.com/sujayadkesar/LateralTrace/releases/latest). No installer is needed.
-2. **Create timelines** with plaso, one per host or all together (see the table below).
-3. **Run** `LateralTrace.exe`, drag the timelines or a folder onto the window, and click **Analyze**.
+2. **Create timelines** with plaso, one per host or all together (see the table below), **or** use the event logs of a triage collection as they are (`C\Windows\System32\winevt\Logs`).
+3. **Run** `LateralTrace.exe`, drag the timelines or folders onto the window (or use **Add event logs…**), and click **Analyze**.
 4. Click **Open report**.
 
 <p align="center"><img src="docs/images/gui.png" alt="LateralTrace window" width="560"></p>
@@ -88,6 +89,7 @@ LateralTrace.exe analyze -o C:\Cases\IR-42\report.html --case "IR-42" C:\Cases\I
 | psort **dynamic** CSV | `psort.py -o dynamic -w host.csv host.plaso` | Default fields are enough. Extra fields such as `--additional_fields event_identifier,source_name,strings,xml_string` are used when present. |
 | psort **l2tcsv** | `psort.py -o l2tcsv -w host.csv host.plaso` | Export with psort's default UTC output time zone (see [Time zones](#time-zones)). |
 | psort **json_line** | `psort.py -o json_line -w host.jsonl host.plaso` | Full event attributes, including `strings` and `xml_string`. |
+| Windows **event logs** (`.evtx`) | none: a host's `C:\Windows\System32\winevt\Logs` folder, as a triage collection (KAPE, Velociraptor, CyLR …) copies it | Read natively, without plaso. Each folder that holds `.evtx` files is one host. See [Event logs without plaso](#event-logs-without-plaso). |
 
 You can load any number of files or folders; folders are searched recursively. Each file's host is taken from, in order of preference:
 
@@ -96,6 +98,18 @@ You can load any number of files or folders; folders are searched recursively. E
 3. the file name (for example `FS01_dynamic.csv`).
 
 You can force it with `--host file=HOST`.
+
+### Event logs without plaso
+
+Most of LateralTrace's detections come from Windows event logs: logons and logon failures, explicit credentials, Kerberos and NTLM, RDP and its session logs, SMB shares, services, scheduled tasks, WinRM and PowerShell, WMI, Sysmon, account changes and log clearing. For these, a folder of `.evtx` files is enough, and reading it takes seconds instead of a plaso run.
+
+- **Reader.** A built-in EVTX reader (no external library) reads every chunk of every log, renders each record's Binary XML the way Windows does, and feeds it to the same rules as plaso input. It reads logs that were not closed cleanly (copied from a live system), including chunks the file header does not count yet.
+- **Recovered records.** Records left in the unused space of a chunk by a cleared or overwritten log are recovered (only when they still decode to a complete event with a matching record number) and marked *recovered* in their evidence.
+- **Damaged logs.** A damaged record costs only that record; a truncated copy is read up to its last complete record; empty and non-EVTX files are skipped. Each case is listed in the report's warnings and in *Sources & method*, which shows every log with its record count, recovered and damaged records, and time span.
+- **The host's own address.** When the collection also holds the SYSTEM hive next to the logs (`…\System32\config\SYSTEM`), its computer name and TCP/IP interfaces give the host's own addresses and gateway, as the registry does for plaso input. Without it, the report says the host's own IP address is unknown.
+- **Evidence** is cited as the log and its EventRecordID, for example `Security.evtx record 48211`, in the report, the CSV/JSON exports and the forensic report.
+- **Accuracy.** Records read exactly as Windows' own event log API (`EvtRender`) renders them: every System value and every EventData and UserData value. This was checked on more than a million records of real Windows 10/11 and Server logs, and the CI checks it on every build with synthetic logs. On the same host, the event-log findings are the same as from a plaso timeline of that host.
+- **Not covered without plaso:** registry, Prefetch and Amcache, file system, browser and Linux artefacts. Process the whole collection with plaso when you need those; you can analyse plaso timelines and event-log folders together.
 
 ## The report
 
@@ -157,6 +171,7 @@ Pages carry the classification at the top and the case and page number at the bo
 - **json_line and `.plaso`:** timestamps are UTC microseconds.
 - **Dynamic CSV:** the `datetime` column is ISO 8601 with an explicit offset, so any output zone is converted correctly.
 - **l2tcsv:** has separate `date`, `time` and `timezone` columns. LateralTrace reads it as UTC, so export l2tcsv with the default UTC zone.
+- **Event logs read natively:** each record's creation time is a Windows FILETIME in UTC; it is rounded to the microsecond as plaso does.
 
 **What LateralTrace does:** it normalises everything to UTC internally. The report opens in UTC. The **Show times in** menu (bottom left) switches the whole report to another zone and converts every view: the story, both graphs, the tables, the calendar, the histograms and the CSV/JSON exports. The zones offered are:
 
@@ -171,6 +186,10 @@ The choice is remembered in that browser. Daylight-saving changes are handled fo
 ```
 LateralTrace.exe                       start the graphical interface
 LateralTrace.exe analyze [options] <input>...
+LateralTrace.exe evtx-xml <file.evtx>  print every record of an event log as XML, one per line
+
+  <input> is a plaso timeline (.plaso, dynamic CSV, l2tcsv, json_line), a folder of
+  .evtx event logs (one host), a single .evtx file, or a folder to search recursively.
 
   -o, --output <file.html>     report path (default: LateralTrace_report.html)
       --case <name>            case name shown in the report
@@ -235,6 +254,8 @@ Very noisy low and info rules are capped deterministically, keeping the earliest
 
 On a 12-core machine, the five-host scenario scaled with `--noise 400000` takes **2.4 s**. That is 2,000,114 rows (780 MB) across dynamic CSV, l2tcsv, json_line and `.plaso`. It gives the same 119 findings as the small scenario. Files are streamed through a keyword pre-filter and a worker pool, so memory stays low however large the input.
 
+Event logs are read the same way, chunk by chunk across all cores: a server's `winevt\Logs` folder of about 600 MB (900,000 records) takes **under 8 s**.
+
 ## Building from source
 
 LateralTrace builds with the Rust GNU toolchain, so Visual Studio is not needed.
@@ -253,8 +274,8 @@ After building, the script checks that the exe imports only DLLs that ship with 
 
 ## Tests
 
-- **`cargo test`** covers time parsing, IP and host normalisation, the plaso evtx message, strings and XML parsers, and the Sysmon schema alignment.
-- **`testdata/gen_testdata.py`** writes a synthetic five-host intrusion in all four input formats. It includes:
+- **`cargo test`** covers time parsing, IP and host normalisation, the plaso evtx message, strings and XML parsers, the Sysmon schema alignment, the EVTX value formats and damaged chunks, the hive reader, and status-code normalisation.
+- **`testdata/gen_testdata.py`** writes a synthetic five-host intrusion in all four input formats, and the Windows hosts again as `.evtx` event logs (written by `testdata/evtx_writer.py` in the layout Windows uses), with a SYSTEM hive for FS01. It includes:
   - an SSH brute force;
   - RDP password spraying;
   - LSASS dumping, PsExec, Kerberoasting, WinRM and DCSync;
@@ -262,13 +283,14 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - log clearing, TeamViewer, rclone and a chisel tunnel.
 
   Benign noise is mixed in, including machine-account logons that must be ignored.
-- **`testdata/verify_report.py`** runs the analyser twice and makes 62 checks:
+- **`testdata/verify_report.py`** runs the analyser and makes 76 checks:
   - every detection and edge;
   - first access and the `203.0.113.45 → WS01 → FS01 → DC01` pivot chain;
   - host and account summaries, story references and evidence;
   - real-world plaso variants: duplicate evtx records, WinRM client attribution, a host's own address and gateway from its registry, SMB share reconnect noise;
   - run-to-run determinism;
-  - that the HTML has no external resources and includes the forensic report export.
+  - that the HTML has no external resources and includes the forensic report export;
+  - native event logs: every record reads exactly as Windows' event log API renders it (on Windows), every event-log finding, edge and the pivot chain of the plaso run are found again from the `.evtx` folders, evidence cites log and record, and damaged logs are handled: a record recovered from a cleared log, a corrupted record, a truncated copy, empty and non-EVTX files.
 
 Every push and pull request is built and tested by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)); pushing a `v*` tag publishes the release with the exe and its SHA-256 ([`release.yml`](.github/workflows/release.yml)).
 
@@ -281,6 +303,8 @@ The detection rules contain the command-line strings of attack tools, so a signa
 - A timeline only contains what was logged, retained and parsed. When there is no finding, that does not prove there was no activity.
 - In dynamic and l2tcsv output, event messages come from plaso's formatter. The `Strings: [...]` list is parsed by position, using the documented EventData order for each event ID. When `xml_string` is available (json_line, `.plaso` or additional fields), names are read from the XML instead.
 - Artefacts without a host field (registry, prefetch, file system) are attributed to the host of their timeline file.
+- Very large inputs, such as a domain controller's multi-gigabyte Security log, can give more than a million findings (most of them the DC authenticating the rest of the domain). They need several GB of memory and produce a report too large for a browser to open.
+- Event logs read natively: only the `.evtx` format (Windows Vista and later); legacy `.evt` logs need plaso. A string value ends at its first NUL character, as Windows shows it. Records Windows itself no longer lists (in chunks the header does not count yet, or in unused space) are still read, so counts can be higher than in Event Viewer.
 
 ## Project layout
 
@@ -291,6 +315,8 @@ The detection rules contain the command-line strings of attack tools, so a signa
 | `src/input.rs` | format detection, streaming readers, worker pool |
 | `src/sqlite.rs` | read-only SQLite B-tree reader for `.plaso` |
 | `src/evtx.rs` | plaso evtx message, strings and XML parsing; EventData templates |
+| `src/evtxfile.rs` | native EVTX reader: chunks, Binary XML templates, recovery of records in unused space |
+| `src/regf.rs` | minimal registry hive reader for the SYSTEM hive next to event logs |
 | `src/rules.rs` | detection rules |
 | `src/kb.rs` | knowledge base: tools, pipes, status codes, ATT&CK, rule catalogue |
 | `src/correlate.rs` | sessions, brute force, Kerberoasting, inference, graph, chains, summaries |
@@ -299,7 +325,7 @@ The detection rules contain the command-line strings of attack tools, so a signa
 | `assets/report/` | the offline report app (HTML, CSS, JavaScript; no external libraries) |
 | `build.rs` | embeds the icon, version information and manifest |
 | `tools/make_icon.py` | renders `assets/logo.svg` into `assets/LateralTrace.ico` |
-| `testdata/` | synthetic scenario generator and end-to-end verification |
+| `testdata/` | synthetic scenario generator (plaso formats and `.evtx`), EVTX and hive writer, end-to-end verification |
 | `.github/workflows/` | CI build and test, and the tag-driven release |
 
 ## Credits

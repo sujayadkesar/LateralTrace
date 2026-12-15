@@ -38,6 +38,7 @@ const ID_OPEN: i32 = 111;
 const ID_PROG: i32 = 112;
 const ID_STAGE: i32 = 113;
 const ID_LOG: i32 = 114;
+const ID_ADDE: i32 = 115;
 const ID_L1: i32 = 120;
 const ID_L2: i32 = 121;
 const ID_L3: i32 = 122;
@@ -60,6 +61,7 @@ struct Ctl {
     list: isize,
     addf: isize,
     addd: isize,
+    adde: isize,
     rem: isize,
     clr: isize,
     case: isize,
@@ -321,7 +323,7 @@ fn update_buttons() {
         EnableWindow(h(c.run), (!running && has) as i32);
         EnableWindow(h(c.cancel), running as i32);
         EnableWindow(h(c.open), (!running && has_report) as i32);
-        for x in [c.addf, c.addd, c.rem, c.clr, c.case, c.out, c.browse, c.list] {
+        for x in [c.addf, c.addd, c.adde, c.rem, c.clr, c.case, c.out, c.browse, c.list] {
             EnableWindow(h(x), (!running) as i32);
         }
     }
@@ -329,10 +331,10 @@ fn update_buttons() {
 
 unsafe fn pick_files(owner: HWND) -> Vec<String> {
     let mut buf = vec![0u16; 65536];
-    let filter: Vec<u16> = "Plaso timelines (*.csv;*.jsonl;*.json;*.plaso;*.txt)\0*.csv;*.jsonl;*.json;*.plaso;*.txt;*.tsv\0All files (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Plaso timelines and event logs (*.csv;*.jsonl;*.json;*.plaso;*.evtx)\0*.csv;*.jsonl;*.json;*.plaso;*.txt;*.tsv;*.evtx\0Windows event logs (*.evtx)\0*.evtx\0All files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title = wz("Select plaso timelines (psort dynamic / l2tcsv / json_line, or .plaso)");
+    let title = wz("Select plaso timelines (psort dynamic / l2tcsv / json_line, .plaso) or Windows event logs (.evtx)");
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
@@ -364,9 +366,9 @@ unsafe fn pick_files(owner: HWND) -> Vec<String> {
     parts[1..].iter().map(|f| dir.join(f).display().to_string()).collect()
 }
 
-unsafe fn pick_folder(owner: HWND) -> Option<String> {
+unsafe fn pick_folder(owner: HWND, title: &str) -> Option<String> {
     let mut name = vec![0u16; 1024];
-    let title = wz("Select a folder: all timelines inside it (recursively) will be analysed");
+    let title = wz(title);
     let mut bi: BROWSEINFOW = std::mem::zeroed();
     bi.hwndOwner = owner;
     bi.pszDisplayName = name.as_mut_ptr();
@@ -426,13 +428,14 @@ fn layout() {
         };
         mv(c.l1, m, y, w - 2 * m, sc(18));
         y += sc(22);
-        let list_h = ((hh as f32 * 0.30) as i32).max(sc(4 * 28 + 3 * 6));
+        let list_h = ((hh as f32 * 0.30) as i32).max(sc(5 * 28 + 4 * 6));
         mv(c.list, m, y, w - 2 * m - bw - gap, list_h);
         let bx = w - m - bw;
         mv(c.addf, bx, y, bw, bh);
         mv(c.addd, bx, y + bh + gap, bw, bh);
-        mv(c.rem, bx, y + 2 * (bh + gap), bw, bh);
-        mv(c.clr, bx, y + 3 * (bh + gap), bw, bh);
+        mv(c.adde, bx, y + 2 * (bh + gap), bw, bh);
+        mv(c.rem, bx, y + 3 * (bh + gap), bw, bh);
+        mv(c.clr, bx, y + 4 * (bh + gap), bw, bh);
         y += list_h + sc(12);
         let lw = sc(90);
         mv(c.l2, m, y + sc(4), lw, sc(18));
@@ -459,10 +462,11 @@ unsafe fn create_controls(hwnd: HWND) {
     let mut c = Ctl { main: hwnd as isize, dpi, ..Default::default() };
     CTL.with(|x| x.set(c));
     FONT.with(|f| f.set(ui_font() as isize));
-    c.l1 = child(hwnd, "STATIC", "Timelines (psort dynamic CSV, l2tcsv, json_line or .plaso) - drag && drop files or folders here:", 0, 0, ID_L1);
+    c.l1 = child(hwnd, "STATIC", "Plaso timelines (dynamic CSV, l2tcsv, json_line, .plaso) or Windows event log folders (.evtx) - drag && drop here:", 0, 0, ID_L1);
     c.list = child(hwnd, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | (LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32, WS_EX_CLIENTEDGE, ID_LIST);
     c.addf = child(hwnd, "BUTTON", "Add files...", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_ADDF);
     c.addd = child(hwnd, "BUTTON", "Add folder...", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_ADDD);
+    c.adde = child(hwnd, "BUTTON", "Add event logs...", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_ADDE);
     c.rem = child(hwnd, "BUTTON", "Remove", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_REM);
     c.clr = child(hwnd, "BUTTON", "Clear", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_CLR);
     c.l2 = child(hwnd, "STATIC", "Case name:", 0, 0, ID_L2);
@@ -474,7 +478,7 @@ unsafe fn create_controls(hwnd: HWND) {
     c.cancel = child(hwnd, "BUTTON", "Cancel", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_CANCEL);
     c.open = child(hwnd, "BUTTON", "Open report", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_OPEN);
     c.prog = child(hwnd, "msctls_progress32", "", PBS_SMOOTH, 0, ID_PROG);
-    c.stage = child(hwnd, "STATIC", "Ready. Add one or more timelines, then press Analyze.", SS_ENDELLIPSIS as u32, 0, ID_STAGE);
+    c.stage = child(hwnd, "STATIC", "Ready. Add timelines or event log folders, then press Analyze.", SS_ENDELLIPSIS as u32, 0, ID_STAGE);
     c.log = child(
         hwnd,
         "EDIT",
@@ -489,7 +493,7 @@ unsafe fn create_controls(hwnd: HWND) {
     DragAcceptFiles(hwnd, 1);
     layout();
     append_log(&format!(
-        "LateralTrace {} - deterministic remote access & lateral movement analysis of plaso timelines.",
+        "LateralTrace {} - deterministic remote access & lateral movement analysis of plaso timelines and Windows event logs.",
         crate::VERSION
     ));
     append_log("Everything runs locally; the report is a single offline HTML file.");
@@ -672,8 +676,23 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
             add_paths(f);
         }
         ID_ADDD => {
-            if let Some(d) = pick_folder(hwnd) {
+            if let Some(d) = pick_folder(hwnd, "Select a folder: all timelines and event log folders inside it (recursively) will be analysed") {
                 add_paths(vec![d]);
+            }
+        }
+        ID_ADDE => {
+            let title = "Select Windows event logs: a winevt\\Logs folder, or a triage collection (each folder holding .evtx files is analysed as one host; a SYSTEM hive next to it gives the host's IP)";
+            if let Some(d) = pick_folder(hwnd, title) {
+                let found: Vec<String> = crate::input::expand_inputs(&[PathBuf::from(&d)])
+                    .into_iter()
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.display().to_string())
+                    .collect();
+                if found.is_empty() {
+                    MessageBoxW(hwnd, wz(&format!("No .evtx event logs were found in\n{}", d)).as_ptr(), wz("LateralTrace").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                } else {
+                    add_paths(found);
+                }
             }
         }
         ID_REM => {

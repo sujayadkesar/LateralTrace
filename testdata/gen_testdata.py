@@ -34,7 +34,10 @@ import json
 import os
 import random
 import sqlite3
+import struct
 import zlib
+
+import evtx_writer as ew
 
 SEC = "Microsoft-Windows-Security-Auditing"
 SCM = "Service Control Manager"
@@ -122,9 +125,10 @@ class Host:
 
     def evt(self, when, prov, eid, fields, desc="Creation Time"):
         order = T.get((prov, eid))
-        strings = [str(fields.get(k, "-")) for k in order.split()] if order else [str(v) for v in fields.values()]
+        names = order.split() if order else list(fields)
+        strings = [str(fields.get(k, "-")) for k in names]
         self.rec += 1
-        self.rows.append((when, "evtx", dict(prov=prov, eid=eid, strings=strings, computer=FQDN.get(self.name, self.name), record=self.rec, desc=desc)))
+        self.rows.append((when, "evtx", dict(prov=prov, eid=eid, strings=strings, names=names, computer=FQDN.get(self.name, self.name), record=self.rec, desc=desc)))
 
     def art(self, when, **kw):
         self.rows.append((when, "art", kw))
@@ -428,9 +432,161 @@ def write_plaso(h, path):
     db.close()
 
 
+# ------------------------------------------------------ native event logs
+# The Windows hosts' events again, as the .evtx files a triage collection holds
+# (<host>\C\Windows\System32\winevt\Logs), for LateralTrace's native EVTX input.
+USER_DATA = {LSM: ("EventXML", "Event_NS"), RCM: ("EventXML", "Event_NS"),
+             EVL: ("LogFileCleared", "http://manifests.microsoft.com/win/2004/08/windows/eventlog")}
+CLASSIC = {SCM: 16384}  # classic providers carry Qualifiers and EventSourceName
+
+
+def channel_of(prov):
+    return CHANNEL_FILE.get(prov, "Application.evtx")[:-5].replace("%4", "/")
+
+
+def keywords(prov, eid):
+    if prov == SEC:
+        return 0x8010000000000000 if eid in (4625, 4771, 4776) else 0x8020000000000000
+    return 0x8080000000000000 if prov == SCM else 0x8000000000000000
+
+
+def evtx_record(w, when, p, rid=None):
+    prov, eid = p["prov"], p["eid"]
+    vals = [ew.typed(n, v) for n, v in zip(p["names"], p["strings"])]
+    types = [v.ty for v in vals]
+    key = f"{prov}/{eid}/" + ",".join(f"{n}:{t}" for n, t in zip(p["names"], types))
+    tree = ew.event_tree(prov, GUIDS.get(prov), p["names"], types, USER_DATA.get(prov), prov if prov in CLASSIC else None)
+    t = ew.filetime(when)
+    rid = w.next_id if rid is None else rid
+    sysv = ew.system_values(eid, rid, t, channel_of(prov), p["computer"], level=0 if prov in (SEC, EVL) else 4, keywords=keywords(prov, eid),
+                            qualifiers=CLASSIC.get(prov), pid=640 if prov == SEC else 1200, tid=700 + rid % 97,
+                            user_sid=None if prov in (SEC, EVL, SCM) else "S-1-5-18")
+    return t, key, tree, sysv + vals, rid
+
+
+def write_evtx_host(h, root, hive=None):
+    logs = os.path.join(root, h.name, "C", "Windows", "System32", "winevt", "Logs")
+    os.makedirs(logs, exist_ok=True)
+    files = {}
+    for when, kind, p in h.rows:
+        if kind != "evtx":
+            continue
+        w = files.setdefault(CHANNEL_FILE.get(p["prov"], "Application.evtx"), ew.EvtxWriter())
+        t, key, tree, vals, rid = evtx_record(w, when, p)
+        w.add(t, key, tree, vals, rid)
+    for name, w in files.items():
+        w.write(os.path.join(logs, name))
+    if hive:
+        cfg = os.path.join(root, h.name, "C", "Windows", "System32", "config")
+        os.makedirs(cfg, exist_ok=True)
+        ew.write_hive(os.path.join(cfg, "SYSTEM"), hive, ew.filetime(at(0, 5, 0)))
+    return sum(len(w.chunks) for w in files.values())
+
+
+def system_hive(name, ip, gateway):
+    tcpip = "ControlSet001\\Services\\Tcpip\\Parameters\\Interfaces\\{6b1f6c2e-1d2a-4c3b-9e8f-0a1b2c3d4e5f}"
+    return {
+        "Select": [("Current", *ew.reg_dword(1)), ("Default", *ew.reg_dword(1))],
+        "ControlSet001\\Control\\ComputerName\\ComputerName": [("ComputerName", *ew.reg_sz(name))],
+        tcpip: [("EnableDHCP", *ew.reg_dword(0)), ("IPAddress", *ew.reg_multi_sz([ip])), ("SubnetMask", *ew.reg_multi_sz(["255.255.255.0"])),
+                ("DefaultGateway", *ew.reg_multi_sz([gateway])), ("NameServer", *ew.reg_sz("10.10.1.10"))],
+        "ControlSet001\\Services\\Tcpip\\Parameters\\Interfaces\\{00000000-0000-0000-0000-000000000001}": [("EnableDHCP", *ew.reg_dword(1)), ("DhcpIPAddress", *ew.reg_sz("0.0.0.0"))],
+    }
+
+
+def write_type_zoo(path):
+    """Every BinXML value type and template feature in one log, for the check
+    against Windows' own rendering (not part of the scenario)."""
+    w = ew.EvtxWriter()
+    when = at(4, 0, 0)
+    zoo = [
+        ("Text", ew.s("plain")), ("Empty", ew.s("")), ("Markup", ew.s("a & b < c > d ' e \" f")), ("Lines", ew.s("line1\r\n\tline2\nend\r\n")),
+        ("Unicode", ew.s("ção 日本 \u200e\u00a0µ \U0001F600")), ("Ansi", ew.ansi("café €5")), ("Int8", ew.i8(-5)), ("UInt8", ew.u8(200)),
+        ("Int16", ew.i16(-300)), ("UInt16", ew.u16(60000)), ("Int32", ew.i32(-70000)), ("UInt32", ew.u32(4000000000)),
+        ("Int64", ew.i64(-5000000000000)), ("UInt64", ew.u64(2 ** 63 + 5)), ("True", ew.boolean(True)), ("False", ew.boolean(False)),
+        ("Binary", ew.binary(b"\x00\x01\xab\xff")), ("Guid", ew.guid("{0a1b2c3d-4e5f-6789-abcd-ef0123456789}")),
+        ("FileTime", ew.ft(ew.filetime(at(1, 2, 3, 456789)))), ("SysTime", ew.systime(2026, 3, 14, 1, 2, 3, 456, 6)),
+        ("Sid", ew.sid("S-1-5-21-3623811015-3361044348-30300820-500")), ("SidWellKnown", ew.sid("S-1-5-18")),
+        ("Hex32Zero", ew.hex32(0)), ("Hex32", ew.hex32(0xDEADBEEF)), ("Hex64", ew.hex64(0x3E7)), ("Hex64Big", ew.hex64(0x8020000000000000)),
+    ]
+    names = [n for n, _ in zoo]
+    types = [v.ty for _, v in zoo]
+    tree = ew.event_tree("LateralTrace-TypeZoo", "{11111111-2222-3333-4444-555555555555}", names, types)
+    for i in range(3):  # the 2nd and 3rd records reference the template defined by the 1st
+        t = ew.filetime(when) + i
+        w.add(t, "zoo", tree, ew.system_values(4000 + i, w.next_id, t, "Application", "ZOO.corp.local", user_sid="S-1-5-18") + [v for _, v in zoo])
+    # arrays expand into one element per item; optional empty content drops the element
+    sysv_tree = ew.event_tree("LateralTrace-TypeZoo", None, [], [])
+    ed = ew.El("EventData", children=[ew.El("Data", children=[ew.Sub(ew.SYSTEM_SUBS, 0x81)]),
+                                      ew.El("Data", [("Name", "Numbers")], [ew.Sub(ew.SYSTEM_SUBS + 1, 0x88)]),
+                                      ew.El("Data", [("Name", "Optional")], [ew.Sub(ew.SYSTEM_SUBS + 2, 0x01, True)]),
+                                      ew.El("Data", [("Name", "Literal")], ["fixed text"]),
+                                      ew.El("Binary", children=[ew.Sub(ew.SYSTEM_SUBS + 3, 0x0E, True)])])
+    tree2 = ew.El("Event", [("xmlns", ew.EVENT_NS)], [sysv_tree.children[0], ed])
+    for i, (opt, binv) in enumerate([(ew.NULL, ew.NULL), (ew.s("present"), ew.binary(b"\x10\x20"))]):
+        t = ew.filetime(when) + 10 + i
+        w.add(t, "arrays", tree2, ew.system_values(18456, w.next_id, t, "Application", "ZOO.corp.local", level=0, qualifiers=49152)
+              + [ew.str_array(["sa", "", " Reason: x", " [CLIENT: 10.10.1.99]"]), ew.u32_array([1, 2, 300]), opt, binv])
+    w.write(path)
+
+
+def write_damaged(root):
+    """A small host whose logs are damaged in the ways triage collections are:
+    a record left in unused space (cleared/overwritten log), a corrupted record,
+    a broken record header, a truncated file, an empty file and a non-EVTX file."""
+    logs = os.path.join(root, "LAB01", "Logs")
+    os.makedirs(logs, exist_ok=True)
+    rnd = random.Random(99)
+    host = Host("LAB01")
+    FQDN["LAB01"] = "LAB01.corp.local"
+    for i in range(400):
+        when = at(0, 0) + dt.timedelta(seconds=7 * i)
+        logon(host, when, "LAB01$", 3, "10.10.1.10", "DC01", f"0x{0x10000 + i:x}", auth="Kerberos", proc="Kerberos", dom=DOM)
+    logon(host, at(1, 0, 0), "lab_admin", 10, "198.51.100.99", "KALI", "0x7a110")
+    sec = ew.EvtxWriter()
+    for when, kind, p in host.rows:
+        sec.add(*evtx_record(sec, when, p)[:4])
+    # a remote logon from before the log was cleared: only in unused space
+    old = Host("LAB01")
+    logon(old, at(0, 30, 0), "old_admin", 10, "198.51.100.77", "OLDBOX", "0x5150")
+    when, _, p = old.rows[-1]
+    t, key, tree, vals, _ = evtx_record(sec, when, p, rid=90001)
+    sec.add_unused(t, key, tree, vals, 90001)
+    sec.write(os.path.join(logs, "Security.evtx"))
+    # System.evtx: one record's body overwritten, a later record's header wiped
+    sysw = ew.EvtxWriter()
+    for i in range(120):
+        p = dict(prov=SCM, eid=7036, names=["param1", "param2", "binary"], strings=[f"Service {i}", "running", "-"], computer="LAB01.corp.local")
+        sysw.add(*evtx_record(sysw, at(0, 0) + dt.timedelta(minutes=i), p)[:4])
+    b = bytearray(sysw.bytes())
+    recs = [o for o in range(4096 + 512, 4096 + ew.CHUNK, 8) if b[o:o + 4] == b"**\0\0"]
+    b[recs[10] + 24:recs[10] + 40] = bytes(rnd.randrange(256) for _ in range(16))
+    b[recs[30]:recs[30] + 4] = b"\0\0\0\0"
+    open(os.path.join(logs, "System.evtx"), "wb").write(bytes(b))
+    # truncated in the middle of its second chunk
+    data = sec.bytes()
+    open(os.path.join(logs, "Microsoft-Windows-TerminalServices-LocalSessionManager%4Operational.evtx"), "wb").write(data[:4096 + ew.CHUNK + 20000])
+    open(os.path.join(logs, "Empty.evtx"), "wb").close()
+    open(os.path.join(logs, "NotAnEventLog.evtx"), "wb").write(bytes(rnd.randrange(256) for _ in range(9000)))
+
+
+def write_evtx_tree(H, root):
+    """All native-EVTX fixtures: Windows hosts, FS01's SYSTEM hive, the type zoo, the damaged host."""
+    chunks = 0
+    for name in ("WS01", "FS01", "DC01", "WS02"):
+        # FS01's network configuration also exists as a registry row in the plaso scenario
+        chunks += write_evtx_host(H[name], root, system_hive(name, IPS[name], "10.10.1.1") if name == "FS01" else None)
+    os.makedirs(os.path.join(root, "_zoo"), exist_ok=True)
+    write_type_zoo(os.path.join(root, "_zoo", "types.evtx"))
+    write_damaged(os.path.join(root, "_damaged"))
+    return chunks
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-o", "--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenario"))
+    ap.add_argument("--evtx", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenario_evtx"),
+                    help="folder for the native event-log fixtures ('' to skip)")
     ap.add_argument("--noise", type=int, default=1500, help="benign rows per host (default 1500)")
     ap.add_argument("--seed", type=int, default=1337)
     a = ap.parse_args()
@@ -443,6 +599,9 @@ def main():
     write_l2t(H["LNX01"], os.path.join(a.out, "LNX01_l2tcsv.csv"))
     total = sum(len(h.rows) for h in H.values())
     print(f"wrote {total} rows for {len(H)} hosts to {a.out}")
+    if a.evtx:
+        n = write_evtx_tree(H, a.evtx)
+        print(f"wrote event logs ({n} chunks) for WS01, FS01, DC01, WS02 and the test logs to {a.evtx}")
 
 
 if __name__ == "__main__":

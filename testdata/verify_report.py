@@ -7,6 +7,10 @@
 2. runs `LateralTrace analyze` twice (HTML + --json)
 3. checks every expected detection, edge, chain and summary
 4. checks the two runs are identical (determinism) and the HTML is self-contained
+5. native event logs: reads the same hosts from .evtx folders (no plaso) and
+   checks that every event-log finding, edge and chain is found again; on
+   Windows also that every record reads exactly as Windows' own event log API
+   renders it; and that damaged, truncated and cleared logs are handled
 Exit code 0 when everything passes.
 """
 import argparse
@@ -22,7 +26,10 @@ ATT = "203.0.113.45"
 
 
 def run(exe, scen, out_html, out_json):
-    inputs = [os.path.join(scen, f) for f in sorted(os.listdir(scen))]
+    return run_inputs(exe, [os.path.join(scen, f) for f in sorted(os.listdir(scen))], out_html, out_json)
+
+
+def run_inputs(exe, inputs, out_html, out_json):
     cmd = [exe, "analyze", "-q", "--case", "Synthetic scenario", "-o", out_html, "--json", out_json] + inputs
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
@@ -32,11 +39,171 @@ def run(exe, scen, out_html, out_json):
         return json.load(fh), p.stdout
 
 
+# ---------------------------------------------------------------- native EVTX
+NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+
+
+def windows_events(path):
+    """Every record as Windows' own event log API renders it (wevtapi EvtQuery/EvtRender)."""
+    import ctypes
+    from ctypes import wintypes
+    w = ctypes.WinDLL("wevtapi.dll", use_last_error=True)
+    H = ctypes.c_void_p
+    w.EvtQuery.restype = H
+    w.EvtQuery.argtypes = [H, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    w.EvtNext.argtypes = [H, wintypes.DWORD, ctypes.POINTER(H), wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    w.EvtRender.argtypes = [H, H, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+    w.EvtClose.argtypes = [H]
+    q = w.EvtQuery(None, path, None, 0x2 | 0x100)  # EvtQueryFilePath | EvtQueryForwardDirection
+    if not q:
+        raise OSError(ctypes.get_last_error(), "EvtQuery failed: " + path)
+    out, arr, n = [], (H * 64)(), wintypes.DWORD()
+    buf = ctypes.create_unicode_buffer(1 << 16)
+    try:
+        while w.EvtNext(q, 64, arr, 0xFFFFFFFF, 0, ctypes.byref(n)):
+            for i in range(n.value):
+                used, props = wintypes.DWORD(), wintypes.DWORD()
+                if not w.EvtRender(None, arr[i], 1, ctypes.sizeof(buf), buf, ctypes.byref(used), ctypes.byref(props)):
+                    buf = ctypes.create_unicode_buffer(used.value // 2 + 16)
+                    w.EvtRender(None, arr[i], 1, ctypes.sizeof(buf), buf, ctypes.byref(used), ctypes.byref(props))
+                out.append(buf.value)
+                w.EvtClose(arr[i])
+        if ctypes.get_last_error() != 259:  # ERROR_NO_MORE_ITEMS
+            raise OSError(ctypes.get_last_error(), "EvtNext failed: " + path)
+    finally:
+        w.EvtClose(q)
+    return out
+
+
+def event_fields(xml):
+    """(record id, comparable content): System values and every EventData/UserData value."""
+    import xml.etree.ElementTree as ET
+    e = ET.fromstring(xml)
+    s = e.find(NS + "System")
+    norm = lambda t: (t or "").replace("\r\n", "\n").replace("\r", "\n")
+    sysv = []
+    for c in s:
+        sysv.append((c.tag.split("}")[-1], norm(c.text), tuple(sorted(c.attrib.items()))))
+    data = []
+    for sec in ("EventData", "UserData"):
+        x = e.find(NS + sec)
+        if x is not None:
+            for c in x.iter():
+                if c is not x and len(c) == 0:
+                    data.append((c.tag.split("}")[-1], tuple(sorted(c.attrib.items())), norm(c.text)))
+    rid = s.find(NS + "EventRecordID").text
+    return rid, (tuple(sysv), tuple(data))
+
+
+def native_records(exe, path):
+    p = subprocess.run([exe, "evtx-xml", path], capture_output=True)
+    live, recovered = {}, 0
+    for line in p.stdout.decode("utf-8").split("\n"):
+        if not line.strip():
+            continue
+        if line.startswith("<!-- recovered -->"):
+            recovered += 1
+            continue
+        rid, f = event_fields(line)
+        live[rid] = f
+    return live, recovered
+
+
+def check_native(a, scen, D, check):
+    evd = os.path.join(HERE, "scenario_evtx")
+    hosts = ("WS01", "FS01", "DC01", "WS02")
+    logs = [os.path.join(evd, h, "C", "Windows", "System32", "winevt", "Logs") for h in hosts]
+    # 1. every record as Windows renders it
+    if os.name == "nt":
+        files = [os.path.join(d, f) for d in logs + [os.path.join(evd, "_zoo")] for f in sorted(os.listdir(d)) if f.endswith(".evtx")]
+        total, diff, info = 0, 0, ""
+        for f in files:
+            win = dict(event_fields(x) for x in windows_events(f))
+            nat, _ = native_records(a.exe, f)
+            total += len(win)
+            bad = [r for r in set(win) | set(nat) if win.get(r) != nat.get(r)]
+            diff += len(bad)
+            if bad and not info:
+                r = sorted(bad, key=int)[0]
+                info = f"{os.path.basename(f)} record {r}: windows {win.get(r)} / native {nat.get(r)}"[:600]
+        check(f"native EVTX: all {total} records of {len(files)} fixture logs read exactly as Windows' event log API renders them", total > 2000 and diff == 0, info)
+    else:
+        print("  SKIP  native EVTX vs Windows' event log API (not on Windows)")
+    # 2. the scenario from event-log folders, without plaso
+    lnx = os.path.join(scen, "LNX01_l2tcsv.csv")
+    N, _ = run_inputs(a.exe, logs + [lnx], os.path.join(a.out, "native.html"), os.path.join(a.out, "native.json"))
+    N2, _ = run_inputs(a.exe, logs + [lnx], os.path.join(a.out, "native2.html"), os.path.join(a.out, "native2.json"))
+    nf = [fi for fi in N["files"] if fi.get("logs")]
+    check("native EVTX: four hosts read from winevt\\Logs folders, host names from the events, no errors",
+          [fi["host"] for fi in nf] == list(hosts) and all(fi["errors"] == 0 and fi["format"].startswith("Windows event logs (native EVTX") for fi in nf),
+          str([(fi["host"], fi["format"], fi["errors"]) for fi in nf]))
+    K = ("r", "n", "h", "t", "t2", "cnt", "si", "sh", "di", "dh", "u", "dm", "ty", "e", "o", "st", "d", "s", "lid", "p", "cl", "tg", "me", "au", "m")
+    is_ev = lambda f: "winevtx" in (f["ev"].get("par") or "")
+    key = lambda f: tuple(json.dumps(f.get(k), sort_keys=True) for k in K)
+    ka = collections.Counter(key(f) for f in D["f"] if is_ev(f))
+    kb = collections.Counter(key(f) for f in N["f"] if is_ev(f))
+    miss, extra = ka - kb, kb - ka
+    check(f"native EVTX: all {sum(ka.values())} event-log findings of the plaso run found again, field for field",
+          sum(ka.values()) > 50 and not miss and not extra,
+          f"missing {[dict(zip(K, k)) for k in list(miss)[:2]]} extra {[dict(zip(K, k)) for k in list(extra)[:2]]}"[:800])
+    # edges backed by inputs both runs share: the event logs and LNX01's l2tcsv timeline
+    by_a = {f["i"]: f for f in D["f"]}
+    shared = lambda f: is_ev(f) or D["files"][f["ev"]["f"]]["path"].endswith("LNX01_l2tcsv.csv")
+    ea = {(e["s"], e["t"], e["m"]) for e in D["edges"] if any(shared(by_a[i]) for i in e.get("f", []) if i in by_a)}
+    eb = {(e["s"], e["t"], e["m"]) for e in N["edges"]}
+    check("native EVTX: movement graph equals the plaso graph's edges from the same sources", ea == eb and len(eb) >= 10, f"only plaso {sorted(ea - eb)} only native {sorted(eb - ea)}")
+    edges = {e["id"]: e for e in N["edges"]}
+    chains = [[edges[c["steps"][0]["e"]]["s"]] + [edges[s["e"]]["t"] for s in c["steps"]] for c in N["chains"]]
+    want = ["ip:" + ATT, "host:WS01", "host:FS01", "host:DC01"]
+    check("native EVTX: pivot chain 203.0.113.45 -> WS01 -> FS01 -> DC01", any(all(x in p for x in want) and [p.index(x) for x in want] == sorted(p.index(x) for x in want) for p in chains), str(chains[:3]))
+    net = {(n["ip"], n["kind"], n["host"]) for n in N.get("net", [])}
+    check("native EVTX: FS01 address and gateway read from its SYSTEM hive", {("10.10.1.30", "own", "FS01"), ("10.10.1.1", "gateway", "FS01")} <= net, str(net))
+    warn = {fi["host"]: " ".join(fi["warnings"]) for fi in nf}
+    check("native EVTX: hosts without a SYSTEM hive are told their own IP is unknown",
+          all("no SYSTEM hive" in warn[h] for h in ("WS01", "DC01", "WS02")) and "no SYSTEM hive" not in warn["FS01"], str(warn)[:400])
+    files = N["files"]
+
+    def cites(f):
+        ev = f["ev"]
+        fi = files[ev["f"]]
+        if not fi.get("logs"):
+            return True
+        lg = fi["logs"][ev["line"] - 1][0] if 1 <= ev.get("line", 0) <= len(fi["logs"]) else None
+        raw = dict(ev.get("raw") or [])
+        return lg and ev.get("row", 0) > 0 and (ev.get("ls") or "").startswith(lg.replace("%4", "/")) and raw.get("event_record_id") == str(ev["row"])
+    check("native EVTX: every finding cites its log file and EventRecordID", all(cites(f) for f in N["f"]), str([f["ev"] for f in N["f"] if not cites(f)][:2])[:400])
+    for X in (N, N2):
+        X["meta"].pop("generated", None)
+        X["meta"].pop("elapsed", None)
+        X["meta"].pop("command", None)
+        for fi in X["files"]:
+            fi.pop("sec", None)
+    check("native EVTX: two runs produce identical analysis (determinism)", json.dumps(N, sort_keys=True) == json.dumps(N2, sort_keys=True))
+    # 3. damaged logs
+    lab = os.path.join(evd, "_damaged", "LAB01", "Logs")
+    L, _ = run_inputs(a.exe, [lab], os.path.join(a.out, "damaged.html"), os.path.join(a.out, "damaged.json"))
+    fi = L["files"][0]
+    lg = {x[0]: x for x in fi.get("logs", [])}
+    w = " ".join(fi["warnings"])
+    rec = lambda f: dict(f["ev"].get("raw") or []).get("recovered", "")
+    old = [f for f in L["f"] if f.get("si") == "198.51.100.77" and f.get("u") == "old_admin" and f.get("ty") == 10]
+    new = [f for f in L["f"] if f.get("si") == "198.51.100.99" and f.get("u") == "lab_admin" and f.get("ty") == 10]
+    check("damaged logs: an RDP logon left in unused space (cleared log) is recovered and marked as recovered", old and rec(old[0]).startswith("true"), json.dumps(old)[:300])
+    check("damaged logs: the live RDP logon is found and not marked recovered", new and not rec(new[0]), json.dumps(new)[:300])
+    check("damaged logs: empty and non-EVTX files are skipped with a warning", "Empty.evtx: skipped" in w and "NotAnEventLog.evtx: skipped" in w, w[:300])
+    check("damaged logs: a corrupted record and a wiped record header cost only those records (118 of 120, none mislabelled recovered)",
+          lg.get("System.evtx", [0, 0, 0, 1])[2:4] == [118, 0] and "System.evtx: 2 damaged record(s)" in w, str(lg.get("System.evtx")))
+    tr = "Microsoft-Windows-TerminalServices-LocalSessionManager%4Operational.evtx"
+    check("damaged logs: a truncated copy is read up to its last complete record, with a warning",
+          lg.get(tr, [0, 0, 0])[2] > 120 and "the copy is truncated" in w, str(lg.get(tr)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.path.join(HERE, "..", "release", "LateralTrace.exe"))
     ap.add_argument("--out", default=os.path.join(HERE, "out"))
     ap.add_argument("--no-gen", action="store_true")
+    ap.add_argument("--no-evtx", action="store_true", help="skip the native event-log checks")
     a = ap.parse_args()
     a.exe = os.path.abspath(a.exe)
     scen = os.path.join(HERE, "scenario")
@@ -177,6 +344,8 @@ def main():
     ext = re.findall(r'(?:src|href)\s*=\s*["\'](?:https?:)?//', html)
     check("HTML report contains the forensic report export", "function expBuild" in html and "function openExport" in html)
     check("HTML report has no external resources", not ext and "__DATA__" not in html, str(ext[:3]))
+    if not a.no_evtx:
+        check_native(a, scen, D, check)
 
     width = max(len(n) for n, _, _ in results)
     fails = 0

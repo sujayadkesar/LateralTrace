@@ -548,10 +548,18 @@ const COLS = {
   rule: {id: "rule", label: "Rule", w: 150, get: f => f.r},
   file: {id: "file", label: "Evidence", w: 230, get: f => evRef(f)}
 };
+/* Where a piece of evidence sits. Native event-log inputs (a folder of .evtx files, fi.logs set)
+   carry row = EventRecordID and line = the log's position in fi.logs: "Security.evtx record 4711". */
+function evLog(fi, line) { return fi && fi.logs && line ? (fi.logs[line - 1] || [])[0] || "" : ""; }
+function evPos(fi, row, line, sep) {
+  sep = sep || " · ";
+  if (fi && fi.logs) { const lg = evLog(fi, line); return (lg ? lg + " " : "") + (row ? "record " + row : ""); }
+  return [row ? "row " + row : "", line ? "line " + line : ""].filter(Boolean).join(sep);
+}
 function evRef(f) {
   if (!f.ev) return "";
-  const fi = FILES[f.ev.f]; const nm = fi ? fi.path.split(/[\\/]/).pop() : "?";
-  return nm + (f.ev.row ? " · row " + f.ev.row : "") + (f.ev.line ? " · line " + f.ev.line : "");
+  const fi = FILES[f.ev.f]; const nm = fi ? fi.path.split(/[\\/]/).pop() : "?", pos = evPos(fi, f.ev.row, f.ev.line);
+  return nm + (pos ? " · " + pos : "");
 }
 
 /* ============================================================== drawer */
@@ -597,12 +605,12 @@ function openFinding(id) {
   const ev = f.ev || {}, fi = FILES[ev.f] || {};
   h += `<h3 class="h">Raw evidence</h3>` + kvRows([
     ["Source file", fi.path || ""], ["Format", fi.format || ""],
-    ["Row / line", (ev.row ? "row " + ev.row : "") + (ev.line ? "  ·  line " + ev.line : "")],
+    fi.logs ? ["Event log record", evPos(fi, ev.row, ev.line)] : ["Row / line", evPos(fi, ev.row, ev.line, "  ·  ")],
     ["Original log source", ev.ls], ["Artifact", ev.art], ["Plaso parser", ev.par], ["Timestamp meaning", ev.tsd]
   ]);
   if (ev.raw && ev.raw.length) h += `<table class="t raw" style="margin-top:8px"><tbody>${ev.raw.map(kv => `<tr><td>${esc(kv[0])}</td><td>${esc(kv[1])}</td></tr>`).join("")}</tbody></table>`;
-  if (f.xr && f.xr.length) h += `<h3 class="h">Further occurrences (${f.xr.length}${f.cnt > f.xr.length + 1 ? " of " + (f.cnt - 1) : ""})</h3><table class="t small"><thead><tr><th>Time</th><th>File</th><th>Row</th><th>Line</th></tr></thead><tbody>` +
-    f.xr.map(x => `<tr><td class="nowrap">${esc(fmtTs(x[3]))}</td><td>${esc(((FILES[x[0]] || {}).path || x[0]).split(/[\\/]/).pop())}</td><td>${x[1] || ""}</td><td>${x[2] || ""}</td></tr>`).join("") + `</tbody></table>`;
+  if (f.xr && f.xr.length) h += `<h3 class="h">Further occurrences (${f.xr.length}${f.cnt > f.xr.length + 1 ? " of " + (f.cnt - 1) : ""})</h3><table class="t small"><thead><tr><th>Time</th><th>File</th><th>Location</th></tr></thead><tbody>` +
+    f.xr.map(x => `<tr><td class="nowrap">${esc(fmtTs(x[3]))}</td><td>${esc(((FILES[x[0]] || {}).path || String(x[0])).split(/[\\/]/).pop())}</td><td>${esc(evPos(FILES[x[0]], x[1], x[2]))}</td></tr>`).join("") + `</tbody></table>`;
   if (f.rel && f.rel.length) h += `<h3 class="h">Related findings (${f.rel.length})</h3>` + relTable(f.rel);
   if (ses) { const ids = [ses.lf].concat(ses.ev || [], ses.pr || []).filter((v, i, a) => a.indexOf(v) === i && v !== f.i); if (ids.length) h += `<h3 class="h">Other activity in this logon session (${ids.length})</h3>` + relTable(ids); }
   drawer(`${sevBadge(f.s)} ${esc(f.n)}<div class="small muted" style="font-weight:400;margin-top:4px">#${f.i} · ${esc(CAT[f.c] || f.c)} · rule <span class="mono">${esc(f.r)}</span>${f.inf ? " · inferred" : ""}</div>`, h);

@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.2.0
+
+### Event logs without plaso
+- **New input: Windows event logs (`.evtx`).** Give LateralTrace a host's `winevt\Logs` folder (from a triage collection) or single `.evtx` files and it reads them itself, without a plaso run first. The GUI has an **Add event logs…** button; a folder picked there or dropped on the window is searched for folders that hold event logs, one host each.
+- **Built-in EVTX reader**, no new dependency: it reads every chunk of every log (also logs that were not closed cleanly), renders each record's Binary XML as Windows does, and feeds the records to the same rules as plaso input. It reads exactly what Windows' own event log API renders, checked on more than a million records of real logs; on the same host the event-log findings, edges and chains are the same as from a plaso timeline.
+- **Recovered records:** records left in unused space by a cleared or overwritten log are recovered when they still decode to a complete event with a matching record number, and are marked *recovered* in their evidence.
+- **Damaged logs** cost only the damaged records: a truncated copy is read up to its last complete record, and empty or non-EVTX files are skipped, each with a warning.
+- **The host's own address:** a SYSTEM hive next to the logs (`…\System32\config\SYSTEM`) gives the computer name, the host's addresses and its gateway. Without it, the report says the host's own IP address is unknown.
+- **Evidence** is cited as log and EventRecordID (`Security.evtx record 48211`) in the evidence panel, the CSV/JSON exports and the forensic report. *Sources & method* lists every log with its records, recovered and damaged records and time span.
+- `LateralTrace.exe evtx-xml <file.evtx>` prints every record of a log as XML, one per line.
+
+### Analysis
+- **NTLM and Kerberos status codes** are compared by value, so plaso's zero-padded `0x00000000` counts as success. Before, successful NTLM validations (4776) written that way were reported as failures, and padded Kerberos codes got no description.
+
+### Tests
+- The synthetic scenario is also written as `.evtx` event logs and a SYSTEM hive (`testdata/evtx_writer.py`). `verify_report.py` now makes 76 checks: the native run must find every event-log finding, edge and the pivot chain of the plaso run; on Windows, every record must read exactly as Windows' event log API renders it; and damaged, truncated, cleared and non-EVTX logs must be handled.
+
 ## 2.1.0
 
 ### Forensic report export

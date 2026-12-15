@@ -1,7 +1,9 @@
 //! Timeline input: format detection, streaming readers (CSV dynamic / l2tcsv,
-//! json_line, .plaso SQLite storage) and the parallel analysis pipeline.
+//! json_line, .plaso SQLite storage, native .evtx event logs) and the parallel
+//! analysis pipeline.
 
 use crate::evtx::{self, Evtx};
+use crate::evtxfile;
 use crate::model::*;
 use crate::rules::{Engine, Out};
 use crate::sqlite;
@@ -22,6 +24,8 @@ pub enum Fmt {
     L2t,
     Jsonl,
     Plaso,
+    /// Windows event logs read natively: one .evtx file, or a folder of them.
+    Evtx,
 }
 
 impl Fmt {
@@ -31,6 +35,7 @@ impl Fmt {
             Fmt::L2t => "psort l2tcsv",
             Fmt::Jsonl => "psort json_line",
             Fmt::Plaso => "plaso storage (.plaso)",
+            Fmt::Evtx => "Windows event logs (native EVTX)",
         }
     }
 }
@@ -86,6 +91,8 @@ pub enum RawSrc<'a> {
     Csv(&'a csv::ByteRecord, &'a Layout),
     Json(&'a Map<String, Value>),
     Plaso(&'a Map<String, Value>, i64, i64),
+    /// natively read event record and the path of its .evtx file
+    Evtx(&'a evtxfile::Record, &'a str),
 }
 
 pub struct Rec<'a> {
@@ -149,6 +156,30 @@ impl<'a> Rec<'a> {
                 }
                 v
             }
+            RawSrc::Evtx(r, path) => {
+                let mut v = vec![
+                    ("source_file".to_string(), path.to_string()),
+                    ("event_record_id".to_string(), r.id.to_string()),
+                ];
+                if r.created != 0 {
+                    v.push(("time_created".to_string(), evtxfile::filetime_iso(r.created)));
+                }
+                v.push(("written_time".to_string(), evtxfile::filetime_iso(r.written)));
+                if r.recovered {
+                    v.push(("recovered".to_string(), "true (carved from unused space in the log)".to_string()));
+                }
+                if let Some(e) = &self.evtx {
+                    v.push(("event_identifier".to_string(), e.eid.to_string()));
+                    v.push(("source_name".to_string(), e.provider.clone()));
+                    v.push(("channel".to_string(), e.channel.clone()));
+                    v.push(("computer_name".to_string(), e.computer.clone()));
+                    for (k, val) in &e.xml_fields {
+                        v.push((k.clone(), val.clone()));
+                    }
+                }
+                v.push(("xml_string".to_string(), r.xml.clone()));
+                v
+            }
         }
     }
 
@@ -157,6 +188,7 @@ impl<'a> Rec<'a> {
         match &self.raw_src {
             RawSrc::Json(m) | RawSrc::Plaso(m, _, _) => m.get(k).filter(|v| !v.is_null()).map(json_str),
             RawSrc::Csv(r, l) => l.col(k).and_then(|i| r.get(i)).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).into_owned()),
+            RawSrc::Evtx(..) => None,
         }
     }
 
@@ -208,12 +240,18 @@ impl<'a> Rec<'a> {
 // ---------------------------------------------------------------------------
 
 pub fn detect(path: &Path) -> Result<Fmt, String> {
+    if path.is_dir() {
+        return if evtx_paths(path).is_empty() { Err("folder holds no .evtx event logs".into()) } else { Ok(Fmt::Evtx) };
+    }
     let mut f = File::open(path).map_err(|e| format!("cannot open: {}", e))?;
     let mut head = vec![0u8; 8192];
     let n = f.read(&mut head).map_err(|e| e.to_string())?;
     head.truncate(n);
     if head.starts_with(b"SQLite format 3\0") {
         return Ok(Fmt::Plaso);
+    }
+    if evtxfile::is_evtx(&head) {
+        return Ok(Fmt::Evtx);
     }
     let text = String::from_utf8_lossy(&head);
     let t = text.trim_start_matches('\u{feff}').trim_start();
@@ -227,28 +265,59 @@ pub fn detect(path: &Path) -> Result<Fmt, String> {
     if first.contains("datetime") || first.contains("timestamp") || first.contains("message") || first.contains(",desc,") {
         return Ok(Fmt::Dynamic);
     }
-    Err("unrecognised timeline format (expected psort dynamic/l2tcsv CSV, json_line or .plaso)".into())
+    Err("unrecognised input (expected psort dynamic/l2tcsv CSV, json_line, .plaso or a Windows .evtx event log)".into())
 }
 
-/// Expand folders into supported timeline files.
+fn is_evtx_name(p: &Path) -> bool {
+    p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("evtx")).unwrap_or(false)
+}
+
+/// The .evtx files of an EVTX input: the file itself, or the logs directly inside a folder.
+pub fn evtx_paths(path: &Path) -> Vec<PathBuf> {
+    if !path.is_dir() {
+        return vec![path.to_path_buf()];
+    }
+    let mut v: Vec<PathBuf> = std::fs::read_dir(path).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && is_evtx_name(p)).collect()).unwrap_or_default();
+    v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default());
+    v
+}
+
+/// Bytes an input will read (a folder of event logs counts its .evtx files).
+pub fn input_size(path: &Path) -> u64 {
+    if path.is_dir() {
+        evtx_paths(path).iter().map(|p| file_size(p)).sum()
+    } else {
+        file_size(path)
+    }
+}
+
+/// Expand folders into supported inputs. A folder that directly holds .evtx event
+/// logs (e.g. `Windows\System32\winevt\Logs` in a triage collection) becomes one
+/// input, analysed as one host's event log set.
 pub fn expand_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     fn walk(p: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-        if depth > 6 {
+        if depth > 8 {
             return;
         }
         if let Ok(rd) = std::fs::read_dir(p) {
             let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             ents.sort();
+            let mut has_evtx = false;
             for e in ents {
                 if e.is_dir() {
                     walk(&e, out, depth + 1);
+                } else if is_evtx_name(&e) {
+                    has_evtx = true;
                 } else {
                     let ext = e.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
                     if ["csv", "jsonl", "json", "plaso"].contains(&ext.as_str()) && detect(&e).is_ok() {
                         out.push(e);
                     }
                 }
+            }
+            if has_evtx {
+                out.push(p.to_path_buf());
             }
         }
     }
@@ -292,13 +361,16 @@ enum Batch {
     Csv(Vec<(csv::ByteRecord, u64, u64)>),
     Json(Vec<(Vec<u8>, u64)>),
     Plaso(Vec<PlasoItem>),
+    /// raw 64 KiB EVTX chunks with the path of their file
+    /// (log path, 1-based position of the log in the input's sorted list, chunk)
+    Evtx(Vec<(Arc<str>, u32, Vec<u8>)>),
 }
 
 const BATCH: usize = 4096;
 
 pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc<Progress>, threads: usize) -> (FileInfo, Out) {
     let start = Instant::now();
-    let mut info = FileInfo { path: path.display().to_string(), size: file_size(path), min_ts: NO_TS, max_ts: NO_TS, ..Default::default() };
+    let mut info = FileInfo { path: path.display().to_string(), size: input_size(path), min_ts: NO_TS, max_ts: NO_TS, ..Default::default() };
     let fmt = match detect(path) {
         Ok(f) => f,
         Err(e) => {
@@ -347,6 +419,7 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
         Fmt::Dynamic | Fmt::L2t => read_csv(csv_reader.take().unwrap(), &tx, prog),
         Fmt::Jsonl => read_jsonl(path, &tx, prog),
         Fmt::Plaso => read_plaso(path, &tx, prog, &mut info),
+        Fmt::Evtx => read_evtx(path, &tx, prog, &mut info),
     };
     drop(tx);
     let mut out = Out::default();
@@ -359,7 +432,11 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
             }
         }
     }
+    if fmt == Fmt::Evtx {
+        evtx_summary(path, &mut info, &out);
+    }
     match read_res {
+        Ok(_) if fmt == Fmt::Evtx => info.rows = out.rows,
         Ok(rows) => info.rows = rows,
         Err(e) => {
             info.errors += 1;
@@ -392,7 +469,7 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
         info.host_source = format!("most frequent event-log Computer field ({} records)", n);
         if hc.len() > 1 {
             info.warnings.push(format!(
-                "{} distinct event-log computer names in this file ({}); non-event-log artefacts are attributed to {}",
+                "{} distinct event-log computer names in this input ({}); records without one are attributed to {}",
                 hc.len(),
                 hc.iter().take(6).map(|(h, _)| h.as_str()).collect::<Vec<_>>().join(", "),
                 h
@@ -417,6 +494,9 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
             info.host = "UNKNOWN-HOST".into();
             info.host_source = "no host information available".into();
         }
+    }
+    if fmt == Fmt::Evtx {
+        evtx_hive(path, file_idx, &mut info, &mut out);
     }
     info.seconds = start.elapsed().as_secs_f64();
     (info, out)
@@ -511,6 +591,59 @@ fn worker(file_idx: u32, rx: Arc<Mutex<Receiver<Batch>>>, engine: Arc<Engine>, l
                     }
                 }
             }
+            Batch::Evtx(chunks) => {
+                for (path, log_no, data) in &chunks {
+                    let co = evtxfile::parse_chunk(data, true);
+                    prog.rows.fetch_add(co.records.len() as u64, Ordering::Relaxed);
+                    let mut st = LogPart::new(path);
+                    st.errors = co.errors as u64;
+                    st.bad_chunks = co.bad_header as u64;
+                    st.first_error = co.first_error.clone();
+                    for r in &co.records {
+                        out.rows += 1;
+                        st.records += 1;
+                        st.recovered += r.recovered as u64;
+                        let ts = evtxfile::filetime_us(if r.created != 0 { r.created } else { r.written });
+                        out.see_ts(ts);
+                        if crate::rules::plausible_ts(ts) {
+                            st.min_ts = st.min_ts.min(ts);
+                            st.max_ts = st.max_ts.max(ts);
+                        }
+                        if !engine.prefilter_text(r.xml.as_bytes()) {
+                            let c = norm_host(xml_text(&r.xml, "Computer"));
+                            if !c.is_empty() {
+                                *out.host_counts.entry(c).or_insert(0) += 1;
+                            }
+                            continue;
+                        }
+                        let e = evtx::from_native(&r.xml);
+                        if e.eid == 0 {
+                            continue;
+                        }
+                        out.candidates += 1;
+                        let rec = Rec {
+                            file: file_idx,
+                            // native evidence is cited as "<log> record <id>": row = EventRecordID,
+                            // line = the log's position in FileInfo.logs (1-based)
+                            row: r.id,
+                            line: *log_no as u64,
+                            ts,
+                            ts_desc: "Creation Time".into(),
+                            parser: "winevtx (LateralTrace native EVTX reader)".into(),
+                            data_type: "windows:evtx:record".into(),
+                            source_long: "WinEVTX".into(),
+                            display_name: path.to_string(),
+                            message: String::new(),
+                            hostname: String::new(),
+                            username: String::new(),
+                            evtx: Some(e),
+                            raw_src: RawSrc::Evtx(r, path),
+                        };
+                        engine.analyze(&rec, &mut out);
+                    }
+                    out.evtx_logs.entry(path.to_string()).or_insert_with(|| LogPart::new(path)).merge(&st);
+                }
+            }
         }
         let added = out.findings.len() - before;
         if added > 0 {
@@ -518,6 +651,188 @@ fn worker(file_idx: u32, rx: Arc<Mutex<Receiver<Batch>>>, engine: Arc<Engine>, l
         }
     }
     out
+}
+
+// ----- native EVTX -----
+
+/// Text of the first `<tag>…</tag>` in rendered event XML.
+fn xml_text<'x>(xml: &'x str, tag: &str) -> &'x str {
+    let open = format!("<{}>", tag);
+    xml.find(&open)
+        .map(|p| &xml[p + open.len()..])
+        .and_then(|r| r.find('<').map(|e| &r[..e]))
+        .unwrap_or("")
+}
+
+/// Reads every .evtx file of the input chunk by chunk; workers parse the chunks.
+fn read_evtx(path: &Path, tx: &std::sync::mpsc::SyncSender<Batch>, prog: &Progress, info: &mut FileInfo) -> Result<u64, String> {
+    let files = evtx_paths(path);
+    if files.is_empty() {
+        return Err("no .evtx event logs found".into());
+    }
+    const PER_BATCH: usize = 16;
+    for (k, f) in files.iter().enumerate() {
+        if prog.cancelled() {
+            return Err("cancelled".into());
+        }
+        let fname = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if files.len() > 1 {
+            prog.set_stage(&format!("Reading event logs {}/{}: {}", k + 1, files.len(), fname));
+        }
+        let mut ef = match evtxfile::EvtxFile::open(f) {
+            Ok(x) => x,
+            Err(e) => {
+                info.errors += 1;
+                info.warnings.push(format!("{}: skipped, {}", fname, e));
+                prog.bytes_done.fetch_add(file_size(f), Ordering::Relaxed);
+                continue;
+            }
+        };
+        if ef.version.0 != 3 {
+            info.warnings.push(format!("{}: unexpected EVTX format version {}.{}", fname, ef.version.0, ef.version.1));
+        }
+        prog.bytes_done.fetch_add(4096.min(ef.size), Ordering::Relaxed);
+        let name: Arc<str> = Arc::from(f.display().to_string().as_str());
+        let mut batch = Vec::with_capacity(PER_BATCH);
+        for i in 0..ef.chunks {
+            if prog.cancelled() {
+                return Err("cancelled".into());
+            }
+            let mut buf = Vec::new();
+            if let Err(e) = ef.read_chunk(i, &mut buf) {
+                info.errors += 1;
+                info.warnings.push(format!("{}: read stopped at {}", fname, e));
+                break;
+            }
+            prog.bytes_done.fetch_add(evtxfile::CHUNK_SIZE as u64, Ordering::Relaxed);
+            batch.push((name.clone(), k as u32 + 1, buf));
+            if batch.len() >= PER_BATCH && tx.send(Batch::Evtx(std::mem::replace(&mut batch, Vec::with_capacity(PER_BATCH)))).is_err() {
+                return Err("analysis workers stopped".into());
+            }
+        }
+        if !batch.is_empty() && tx.send(Batch::Evtx(batch)).is_err() {
+            return Err("analysis workers stopped".into());
+        }
+        if ef.partial >= 512 && !prog.cancelled() {
+            // a truncated copy: read the incomplete last chunk as far as it goes
+            info.warnings.push(format!(
+                "{}: the file ends inside chunk {} ({} of 65536 bytes): the copy is truncated; records in that chunk were read as far as they are complete",
+                fname, ef.chunks, ef.partial
+            ));
+            let mut buf = Vec::new();
+            if ef.read_partial(&mut buf).is_ok() && tx.send(Batch::Evtx(vec![(name.clone(), k as u32 + 1, buf)])).is_err() {
+                return Err("analysis workers stopped".into());
+            }
+        } else if ef.partial > 0 {
+            info.warnings.push(format!("{}: {} bytes after the last complete chunk were ignored (truncated copy?)", fname, ef.partial));
+        }
+        let tail = ef.size.saturating_sub(4096 + ef.chunks * evtxfile::CHUNK_SIZE as u64);
+        prog.bytes_done.fetch_add(tail, Ordering::Relaxed);
+    }
+    Ok(0)
+}
+
+/// Per-log statistics and warnings for a native EVTX input.
+fn evtx_summary(path: &Path, info: &mut FileInfo, out: &Out) {
+    let files = evtx_paths(path);
+    info.format = if path.is_dir() { format!("Windows event logs (native EVTX, {} files)", files.len()) } else { Fmt::Evtx.name().to_string() };
+    let (mut recovered, mut rec_logs, mut damaged) = (0u64, 0usize, Vec::new());
+    for f in &files {
+        let key = f.display().to_string();
+        let mut lp = out.evtx_logs.get(&key).cloned().unwrap_or_else(|| LogPart::new(&key));
+        lp.name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        lp.size = file_size(f);
+        if lp.recovered > 0 {
+            recovered += lp.recovered;
+            rec_logs += 1;
+        }
+        if lp.errors > 0 || lp.bad_chunks > 0 {
+            info.errors += lp.errors;
+            damaged.push(format!(
+                "{}: {} damaged record(s){}{}",
+                lp.name,
+                lp.errors,
+                if lp.bad_chunks > 0 { format!(", {} chunk(s) with a damaged header", lp.bad_chunks) } else { String::new() },
+                if lp.first_error.is_empty() { String::new() } else { format!(" (first: {})", lp.first_error) }
+            ));
+            if info.first_error.is_empty() {
+                info.first_error = format!("{}: {}", lp.name, lp.first_error);
+            }
+        }
+        info.logs.push(lp);
+    }
+    let n = damaged.len();
+    for d in damaged.into_iter().take(12) {
+        info.warnings.push(d);
+    }
+    if n > 12 {
+        info.warnings.push(format!("{} more event log(s) with damaged records", n - 12));
+    }
+    if recovered > 0 {
+        info.warnings.push(format!(
+            "{} record(s) in {} log(s) were recovered from unused space inside the log (cleared or overwritten events); their evidence is marked \"recovered\"",
+            recovered, rec_logs
+        ));
+    }
+}
+
+/// The SYSTEM hive of a triage collection, found next to its event logs
+/// (`…\System32\winevt\Logs` → `…\System32\config\SYSTEM`).
+pub fn find_system_hive(path: &Path) -> Option<PathBuf> {
+    let dir = if path.is_dir() { path.to_path_buf() } else { path.parent()?.to_path_buf() };
+    [dir.join("SYSTEM"), dir.join("..").join("..").join("config").join("SYSTEM"), dir.join("..").join("config").join("SYSTEM")]
+        .into_iter()
+        .find(|c| c.is_file())
+        .map(|c| c.canonicalize().map(|p| PathBuf::from(p.display().to_string().trim_start_matches(r"\\?\"))).unwrap_or(c))
+}
+
+/// Own addresses and gateway from the SYSTEM hive next to the logs, plus the scope note.
+fn evtx_hive(path: &Path, file_idx: u32, info: &mut FileInfo, out: &mut Out) {
+    let mut used = false;
+    if let Some(hp) = find_system_hive(path) {
+        match crate::regf::Hive::open(&hp).ok().as_ref().and_then(crate::regf::system_net) {
+            Some(net) => {
+                used = true;
+                let cn = norm_host(&net.computer_name);
+                if !cn.is_empty() && !info.host.is_empty() && cn != info.host {
+                    info.warnings.push(format!(
+                        "the SYSTEM hive at {} names the computer {}, but the event logs say {}; its network configuration was not used",
+                        hp.display(),
+                        cn,
+                        info.host
+                    ));
+                } else if net.addrs.is_empty() {
+                    info.warnings.push(format!("SYSTEM hive {} ({}) lists no IPv4 interface addresses", hp.display(), net.control_set));
+                } else {
+                    let list = |k: &dyn Fn(&str) -> bool| net.addrs.iter().filter(|a| k(a.0)).map(|a| a.1.clone()).collect::<Vec<_>>().join(", ");
+                    info.warnings.push(format!(
+                        "network configuration read from the SYSTEM hive {} ({}): own address {}; gateway {}",
+                        hp.display(),
+                        net.control_set,
+                        nz_or(&list(&|k| k != "gateway"), "none"),
+                        nz_or(&list(&|k| k == "gateway"), "none")
+                    ));
+                    for (kind, ip, ts) in &net.addrs {
+                        out.netcfg.push(NetCfg { host: String::new(), file: file_idx, ip: ip.clone(), kind, ts: if *ts == 0 { NO_TS } else { evtxfile::filetime_us(*ts) } });
+                    }
+                }
+            }
+            None => info.warnings.push(format!("{} is not a readable SYSTEM hive; the host's own address is unknown", hp.display())),
+        }
+    }
+    info.warnings.push(if used {
+        "Event logs only (plus the SYSTEM hive for the host's network configuration): registry run keys, Prefetch/Amcache, file-system and browser artefacts are not analysed. Process the whole collection with plaso for those.".to_string()
+    } else {
+        "Event logs only: registry, Prefetch/Amcache, file-system and browser artefacts are not analysed, and the host's own IP address is unknown (no SYSTEM hive next to the logs), so connections from the host to itself can look like remote access. Process the whole collection with plaso, or keep the logs in their Windows\\System32\\winevt\\Logs folder next to config\\SYSTEM.".to_string()
+    });
+}
+
+fn nz_or(s: &str, d: &str) -> String {
+    if s.is_empty() {
+        d.to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 // ----- CSV -----

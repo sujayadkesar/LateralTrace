@@ -117,8 +117,11 @@ function expBuild(o) {
   const tr = cells => `<tr>${cells.map(c => `<td>${c}</td>`).join("")}</tr>`;
   const top = (L2, n) => (L2 || []).slice(0, n).map(x => `${esc(x[0])}${x[1] > 1 ? ` <span class="muted">×${num(x[1])}</span>` : ""}`).join("<br>") + ((L2 || []).length > n ? `<br><span class="muted">+${(L2 || []).length - n} more</span>` : "");
   const fname = i => { const fi = FILES[i]; return fi ? fi.path.split(/[\\/]/).pop() : "?"; };
-  // evidence item (numbered in "Scope and evidence") plus row, or line for line-based formats
-  const loc = f => f.ev ? `E${f.ev.f + 1}` + (f.ev.row ? ` row ${num(f.ev.row)}` : f.ev.line ? ` line ${num(f.ev.line)}` : "") : "";
+  // evidence item (numbered in "Scope and evidence") plus row, or line for line-based formats,
+  // or "<log> record <id>" for event logs read natively
+  const loc = f => { if (!f.ev) return ""; const fi = FILES[f.ev.f];
+    if (fi && fi.logs) { const lg = evLog(fi, f.ev.line); return `E${f.ev.f + 1}` + (lg ? ` ${lg}` : "") + (f.ev.row ? ` record ${f.ev.row}` : ""); }
+    return `E${f.ev.f + 1}` + (f.ev.row ? ` row ${num(f.ev.row)}` : f.ev.line ? ` line ${num(f.ev.line)}` : ""); };
   const toc = [];
   let secN = 0, body = "";
   const open = (id, title, appendix) => { const n = appendix ? "" : String(++secN); toc.push([id, n, title]); return `<section id="s-${id}"><h1>${n ? `<span class="n">${n}</span>` : ""}${esc(title)}</h1>`; };
