@@ -556,6 +556,15 @@ function evPos(fi, row, line, sep) {
   if (fi && fi.logs) { const lg = evLog(fi, line); return (lg ? lg + " " : "") + (row ? "record " + row : ""); }
   return [row ? "row " + row : "", line ? "line " + line : ""].filter(Boolean).join(sep);
 }
+/* What the analysis read: plaso output, Windows event logs read natively (fi.logs set), or both.
+   Report text that describes the evidence uses these, so it is right for either kind of input. */
+function srcKinds() { const nat = FILES.filter(fi => fi.logs).length; return {nat, pl: FILES.length - nat}; }
+function srcNoun() { const k = srcKinds(); return k.nat && k.pl ? "plaso timelines and Windows event logs" : k.nat ? "Windows event logs" : "plaso timelines"; }
+function srcWhere() { const k = srcKinds(); return k.nat && k.pl ? "source file and row, or event log and record number" : k.nat ? "event log and record number" : "source file and row"; }
+function srcCount() {
+  const k = srcKinds(), logs = FILES.reduce((a, fi) => a + (fi.logs ? fi.logs.length : 0), 0);
+  return [k.pl ? plural(k.pl, "plaso timeline file") : "", k.nat ? `${plural(k.nat, "folder")} of Windows event logs (${plural(logs, "log")})` : ""].filter(Boolean).join(" and ");
+}
 function evRef(f) {
   if (!f.ev) return "";
   const fi = FILES[f.ev.f]; const nm = fi ? fi.path.split(/[\\/]/).pop() : "?", pos = evPos(fi, f.ev.row, f.ev.line);
@@ -606,7 +615,7 @@ function openFinding(id) {
   h += `<h3 class="h">Raw evidence</h3>` + kvRows([
     ["Source file", fi.path || ""], ["Format", fi.format || ""],
     fi.logs ? ["Event log record", evPos(fi, ev.row, ev.line)] : ["Row / line", evPos(fi, ev.row, ev.line, "  ·  ")],
-    ["Original log source", ev.ls], ["Artifact", ev.art], ["Plaso parser", ev.par], ["Timestamp meaning", ev.tsd]
+    ["Original log source", ev.ls], ["Artifact", ev.art], [fi.logs ? "Parser" : "Plaso parser", ev.par], ["Timestamp meaning", ev.tsd]
   ]);
   if (ev.raw && ev.raw.length) h += `<table class="t raw" style="margin-top:8px"><tbody>${ev.raw.map(kv => `<tr><td>${esc(kv[0])}</td><td>${esc(kv[1])}</td></tr>`).join("")}</tbody></table>`;
   if (f.xr && f.xr.length) h += `<h3 class="h">Further occurrences (${f.xr.length}${f.cnt > f.xr.length + 1 ? " of " + (f.cnt - 1) : ""})</h3><table class="t small"><thead><tr><th>Time</th><th>File</th><th>Location</th></tr></thead><tbody>` +

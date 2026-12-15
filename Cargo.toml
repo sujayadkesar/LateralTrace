@@ -2,7 +2,7 @@
 name = "lateraltrace"
 version = "2.2.0"
 edition = "2021"
-description = "LateralTrace - remote access & lateral movement analyzer for plaso timelines"
+description = "LateralTrace - remote access & lateral movement analyzer for plaso timelines and Windows event logs"
 license = "MIT"
 repository = "https://github.com/sujayadkesar/LateralTrace"
 publish = false

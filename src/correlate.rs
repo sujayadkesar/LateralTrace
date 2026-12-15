@@ -234,7 +234,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     let dup_records = (before - out.findings.len()) as u64;
     if dup_records > 0 {
         warnings.push(format!(
-            "{} findings came from event-log records that plaso wrote more than once (one event per timestamp type, e.g. Creation Time and Content Modification Time); each record is counted once",
+            "{} findings came from event-log records that appear more than once in the input (plaso writes a record once per timestamp type, e.g. Creation Time and Content Modification Time; a record recovered from unused space can repeat a live one); each record is counted once",
             dup_records
         ));
     }

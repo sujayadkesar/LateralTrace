@@ -352,10 +352,10 @@ INIT.report = function () {
   h += `<div class="rsec" id="r-reco"><div class="kicker">Next steps</div><h2>Recommendations</h2>${recommendations(st)}</div>`;
   const cav = (D.story || []).find(p => p.kind === "caveats");
   h += `<div class="rsec alt" id="r-scope"><div class="kicker">Method</div><h2>How to read this report</h2><div class="exec"><div class="prose">
-      <p>All times are shown in <b>${esc(TZ.label())}</b>; change it with “Show times in” at the bottom left. plaso stores every timestamp as UTC. LateralTrace reads the UTC value (json_line <span class="ts">timestamp</span>, the ISO offset in dynamic CSV) and converts it for display only, so changing the zone never changes the evidence.</p>
+      <p>All times are shown in <b>${esc(TZ.label())}</b>; change it with “Show times in” at the bottom left. ${srcKinds().pl ? 'plaso stores every timestamp as UTC; LateralTrace reads the UTC value (json_line <span class="ts">timestamp</span>, the ISO offset in dynamic CSV). ' : ""}${srcKinds().nat ? "Event logs record each event\u2019s time as a Windows FILETIME in UTC. " : ""}Times are converted for display only, so changing the zone never changes the evidence.</p>
       ${cav ? `<p>${cav.segs.map(storySeg).join("")}</p>` : ""}
-      <p>Every statement in this report links to the finding it comes from, and every finding to its source file, row and the original plaso fields. Details: <a data-go="sources">Sources &amp; method</a>.</p></div>
-      <div class="glance"><div class="card"><h5>Inputs</h5>${FILES.slice(0, 8).map(fi => `<div class="small" style="margin-bottom:6px"><b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="tiny muted">${esc(fi.format)} · ${num(fi.rows)} rows · host ${esc(fi.host)}</div></div>`).join("")}${FILES.length > 8 ? `<div class="tiny muted">+${FILES.length - 8} more</div>` : ""}</div></div></div></div>`;
+      <p>Every statement in this report links to the finding it comes from, and every finding to where it was found (${srcWhere()}) and its original fields. Details: <a data-go="sources">Sources &amp; method</a>.</p></div>
+      <div class="glance"><div class="card"><h5>Inputs</h5>${FILES.slice(0, 8).map(fi => `<div class="small" style="margin-bottom:6px"><b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="tiny muted">${esc(fi.format)} · ${num(fi.rows)} ${fi.logs ? "records" : "rows"} · host ${esc(fi.host)}</div></div>`).join("")}${FILES.length > 8 ? `<div class="tiny muted">+${FILES.length - 8} more</div>` : ""}</div></div></div></div>`;
 
   el.innerHTML = h;
   $("[data-export]", el).onclick = openExport;

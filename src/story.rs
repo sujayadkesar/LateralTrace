@@ -96,7 +96,19 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
     // 1. scope
     {
         let mut p = P::new();
-        p.t(format!("{} timeline file(s) with {} rows were analysed", a.files.len(), a.rows));
+        // plaso timelines and folders of event logs read natively (FileInfo.logs set)
+        let nat = a.files.iter().filter(|f| !f.logs.is_empty()).count();
+        let mut what = Vec::new();
+        if a.files.len() > nat {
+            what.push(format!("{} timeline file(s)", a.files.len() - nat));
+        }
+        if nat > 0 {
+            what.push(format!("{} folder(s) of Windows event logs", nat));
+        }
+        if what.is_empty() {
+            what.push("0 input files".to_string());
+        }
+        p.t(format!("{} with {} events were analysed", what.join(" and "), a.rows));
         if n_hosts > 0 {
             p.t(format!(", containing evidence from {} host(s)", n_hosts));
         }
@@ -389,7 +401,7 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
     // caveats
     {
         let mut p = P::new();
-        p.t("All statements are produced by deterministic rules and correlations; every reference (#id) opens the finding and its original timeline row. ");
+        p.t("All statements are produced by deterministic rules and correlations; every reference (#id) opens the finding and the original event it comes from. ");
         let inferred = fs.iter().filter(live).filter(|f| f.inferred).count();
         if inferred > 0 {
             p.t(format!("{} finding(s) carry a source that was inferred by time correlation (marked 'inferred'); verify these manually. ", inferred));
@@ -398,7 +410,7 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
         if fromfile > 0 {
             p.t(format!("For {} file(s) the host name was derived from the file name because no event-log Computer field was present. ", fromfile));
         }
-        p.t("Artefacts without an embedded host name (registry, prefetch, file system) are attributed to the dominant host of their timeline file. Times are kept as UTC internally and shown in the time zone selected in the report header; rows whose timestamp is implausible (before 1995 or far in the future) are excluded from the time span.");
+        p.t("Artefacts without an embedded host name (registry, prefetch, file system) are attributed to the dominant host of their timeline file. Times are kept as UTC internally and shown in the time zone selected in the report header; events whose timestamp is implausible (before 1995 or far in the future) are excluded from the time span.");
         paras.push(p.done("Method & caveats", "caveats"));
     }
 

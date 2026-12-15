@@ -1,4 +1,4 @@
-//! LateralTrace — remote access & lateral movement analyzer for plaso timelines.
+//! LateralTrace — remote access & lateral movement analyzer for plaso timelines and Windows event logs.
 //!
 //! One self-contained executable:
 //!   * no arguments (or double-click)  -> Win32 GUI

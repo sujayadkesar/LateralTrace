@@ -147,22 +147,22 @@ function expBuild(o) {
   /* 2 scope and evidence */
   if (has("scope")) {
     body += open("scope", "Scope and evidence") +
-      `<p>The analysis covers ${plural(FILES.length, "plaso timeline file")} with ${num(META.rows)} rows in total, recorded between <b>${T(META.min, "dthm")}</b> and <b>${T(META.max, "dthm")}</b> (${tzl}). Hosts that have no timeline of their own appear only through the evidence of other hosts.</p>` +
-      `<h2>Evidence items</h2>` + tbl(["#", "File", "Format", "Host", "Rows", "Size", "First event", "Last event", "Parse errors"],
+      `<p>The analysis covers ${srcCount()} with ${num(META.rows)} events in total, recorded between <b>${T(META.min, "dthm")}</b> and <b>${T(META.max, "dthm")}</b> (${tzl}). Hosts that have no evidence item of their own appear only through the evidence of other hosts.</p>` +
+      `<h2>Evidence items</h2>` + tbl(["#", "File", "Format", "Host", "Events", "Size", "First event", "Last event", "Parse errors"],
         FILES.map((fi, i) => tr([`E${i + 1}`, `<b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="path">${esc(fi.path)}</div>`, esc(fi.format), esc(fi.host) + (fi.host_source ? `<div class="muted small">${esc(fi.host_source)}</div>` : ""), num(fi.rows), fmtKB(fi.size || 0), T(fi.min, "dthm"), T(fi.max, "dthm"), fi.errors ? `<span class="bad">${num(fi.errors)}</span>` : "0"])), "small") +
       ((D.net || []).length ? `<h2>Host network configuration</h2><p>Read from each host's own registry (Tcpip\\Parameters\\Interfaces). Events from a host's own address are local activity; connections from a default gateway may hide the real source behind NAT.</p>` +
         tbl(["Address", "Host", "Role"], D.net.map(n => tr([`<span class="mono">${esc(n.ip)}</span>`, esc(n.host), n.kind === "gateway" ? "default gateway" : "own address"])), "narrow") : "") +
-      `<h2>Time reference</h2><p>All times in this report are shown in <b>${tzl}</b>. plaso stores every timestamp as UTC; LateralTrace converts it for display only, so the evidence values are unchanged. Appendix B gives the source file and row for every finding cited.</p></section>`;
+      `<h2>Time reference</h2><p>All times in this report are shown in <b>${tzl}</b>. ${srcKinds().pl ? "plaso stores every timestamp in UTC" + (srcKinds().nat ? ", and event logs" : "") : "Event logs"}${srcKinds().nat ? " record each event\u2019s time as a Windows FILETIME in UTC" : ""}; LateralTrace converts it for display only, so the evidence values are unchanged. Appendix B gives, for every finding cited, its ${srcWhere()}.</p></section>`;
   }
 
   /* 3 methodology */
   if (has("method")) {
     const hows = {}; (D.res || []).forEach(r => hows[r.how || "evidence"] = (hows[r.how || "evidence"] || 0) + 1);
     body += open("method", "Methodology") +
-      `<p>The timelines were processed with <b>${esc(META.tool || "LateralTrace")} ${esc(META.version || "")}</b> on ${T(META.generated, "dthm")} (${tzl}) in ${(+META.elapsed || 0).toFixed(1)} s. LateralTrace reads plaso output directly (dynamic CSV, l2tcsv, json_line and .plaso storage) and applies ${num((D.rules || []).length)} documented detection rules for remote access and lateral movement on Windows and Linux.</p>` +
+      `<p>The evidence was processed with <b>${esc(META.tool || "LateralTrace")} ${esc(META.version || "")}</b> on ${T(META.generated, "dthm")} (${tzl}) in ${(+META.elapsed || 0).toFixed(1)} s. LateralTrace reads plaso output (dynamic CSV, l2tcsv, json_line and .plaso storage) and Windows event logs (.evtx) directly, and applies ${num((D.rules || []).length)} documented detection rules for remote access and lateral movement on Windows and Linux.${srcKinds().nat ? " Event logs were read with its built-in EVTX reader, which renders each record as Windows\u2019 own event log API does; records still intact in unused space of a log (left by clearing or overwriting) are recovered and marked as recovered." : ""}</p>` +
       `<ol class="steps">
-        <li><b>Detection.</b> Each event-log record, registry value, prefetch entry, log line and shell-history entry is matched against the rules (Appendix A). Every match keeps its source file, row and the original plaso fields.</li>
-        <li><b>Normalisation.</b> Host names, accounts (DOMAIN\\user, UPN) and addresses are normalised; machine-account logons (${num(META.machine_logons)}) are counted but not reported as lateral movement.${META.dup_records ? ` ${num(META.dup_records)} findings that plaso wrote twice for the same event-log record were counted once.` : ""}</li>
+        <li><b>Detection.</b> Each event-log record, registry value, prefetch entry, log line and shell-history entry is matched against the rules (Appendix A). Every match keeps where it was found (${srcWhere()}) and its original fields.</li>
+        <li><b>Normalisation.</b> Host names, accounts (DOMAIN\\user, UPN) and addresses are normalised; machine-account logons (${num(META.machine_logons)}) are counted but not reported as lateral movement.${META.dup_records ? ` ${num(META.dup_records)} findings from event-log records that appear more than once in the input were counted once.` : ""}</li>
         <li><b>Address resolution.</b> IP addresses are linked to host names when events name both (${num(hows.evidence || 0)}), from a host's own interface configuration (${num(hows.interface || 0)}), or per event by the name seen within 12 hours when an address changed hands (${num(hows.time || 0)}).</li>
         <li><b>Correlation.</b> Logon sessions are rebuilt from logon IDs; brute force and password spraying are detected as bursts of failures; source and target evidence is joined into one movement graph; time-ordered pivot chains are reconstructed through that graph.</li>
         <li><b>Reporting.</b> Findings are graded informational to critical. This document cites findings as <span class="mono">#number</span>; Appendix B maps each to its evidence.</li></ol>` +
@@ -192,7 +192,7 @@ function expBuild(o) {
         const raw = (pick.length ? pick : raw0).slice(0, 5);
         return `<div class="fcard"><div class="fh">${sev(f.s)}<b>${R(f.i)} ${esc(f.n)}</b></div><dl>${kv.filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${x[1]}</dd>`).join("")}</dl>` +
           (f.why && f.why.length ? `<div class="why"><b>Why it matters:</b> ${f.why.map(w => esc(tsTok(w))).join(" · ")}</div>` : "") +
-          (raw.length ? `<details open><summary>Original plaso fields</summary><table class="raw">${raw.map(r => `<tr><th>${esc(r[0])}</th><td>${esc(String(r[1]).slice(0, 500))}${String(r[1]).length > 500 ? "…" : ""}</td></tr>`).join("")}</table></details>` : "") + `</div>`;
+          (raw.length ? `<details open><summary>${(FILES[(f.ev || {}).f] || {}).logs ? "Original event fields" : "Original plaso fields"}</summary><table class="raw">${raw.map(r => `<tr><th>${esc(r[0])}</th><td>${esc(String(r[1]).slice(0, 500))}${String(r[1]).length > 500 ? "…" : ""}</td></tr>`).join("")}</table></details>` : "") + `</div>`;
       }).join("") + `</section>`;
   }
 
@@ -335,7 +335,7 @@ function expBuild(o) {
     <div class="ctitle"><div class="kick">Digital forensics &amp; incident response</div><h1>${esc(o.title)}</h1><p>${esc(headline)}</p></div>
     <table class="cmeta"><tr><th>Case / reference</th><td>${esc(o.caseRef || "–")}</td></tr><tr><th>Report reference</th><td class="mono">${esc(ref)}</td></tr><tr><th>Prepared by</th><td>${esc(o.author || "–")}</td></tr>${o.org ? `<tr><th>Organisation</th><td>${esc(o.org)}</td></tr>` : ""}
       <tr><th>Report date</th><td>${T(gen, "dmy")}</td></tr><tr><th>Evidence period</th><td>${T(META.min, "dmy")} – ${T(META.max, "dmy")}</td></tr><tr><th>Time zone</th><td>${tzl}</td></tr><tr><th>Classification</th><td><b>${esc(o.cls)}</b></td></tr></table>
-    <div class="cfoot">Generated with ${esc(META.tool || "LateralTrace")} ${esc(META.version || "")} from plaso timelines. Distribution is limited to the recipients named by the case owner.</div></div>`;
+    <div class="cfoot">Generated with ${esc(META.tool || "LateralTrace")} ${esc(META.version || "")} from ${esc(srcNoun())}. Distribution is limited to the recipients named by the case owner.</div></div>`;
   const control = `<section class="ctl"><h1>Document control</h1><table class="narrow"><tr><th>Version</th><th>Date</th><th>Author</th><th>Change</th></tr><tr><td>1.0</td><td>${T(gen, "dmy")}</td><td>${esc(o.author || "–")}</td><td>Initial report</td></tr></table>
     <h2>Contents</h2><ol class="toc">${toc.map(t => `<li${t[1] ? "" : ' class="app"'}><a href="#s-${t[0]}">${t[1] ? `<span>${t[1]}</span>` : ""}${esc(t[2])}</a></li>`).join("")}</ol></section>`;
   // the footer is a CSS string: drop quotes, backslashes and line breaks

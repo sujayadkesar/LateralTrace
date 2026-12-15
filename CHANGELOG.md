@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Report text describes the evidence that was actually analysed: the incident report, *Sources & method*, the narrative and the forensic report export now speak of Windows event logs, event-log records and record numbers for native input (before, some sentences said "plaso timeline files" and "rows" for every input). Evidence panels show "Parser" and "Original event fields" for native records.
+- The duplicate-record note explains both causes: plaso writing a record once per timestamp type, and a recovered record repeating a live one.
+- The exe's file description and the package description mention Windows event logs.
+
 ## 2.2.0
 
 ### Event logs without plaso
