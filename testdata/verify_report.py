@@ -15,6 +15,7 @@ Exit code 0 when everything passes.
 """
 import argparse
 import collections
+import datetime as dt
 import json
 import os
 import re
@@ -109,6 +110,50 @@ def native_records(exe, path):
     return live, recovered
 
 
+def l2t_in_zone(src, dst, zone, offset):
+    """Rewrite an l2tcsv (written in UTC) as psort writes it with --output_time_zone:
+    date and time in the zone, the zone named in the timezone column."""
+    import csv
+    with open(src, newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    head = rows[0]
+    di, ti, zi = head.index("date"), head.index("time"), head.index("timezone")
+    for r in rows[1:]:
+        t = dt.datetime.strptime(r[di] + " " + r[ti], "%m/%d/%Y %H:%M:%S")
+        loc = t + offset(t)
+        r[di], r[ti], r[zi] = loc.strftime("%m/%d/%Y"), loc.strftime("%H:%M:%S"), zone
+    with open(dst, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerows(rows)
+
+
+def us_pacific(t):
+    """UTC offset of US Pacific time at UTC time t (DST: 2nd Sunday of March to 1st Sunday of November)."""
+    def sunday(y, m, n):
+        d = dt.datetime(y, m, 1)
+        d += dt.timedelta(days=(6 - d.weekday()) % 7)
+        return d + dt.timedelta(weeks=n - 1)
+    start = sunday(t.year, 3, 2) + dt.timedelta(hours=10)
+    end = sunday(t.year, 11, 1) + dt.timedelta(hours=9)
+    return dt.timedelta(hours=-7 if start <= t < end else -8)
+
+
+def check_zones(a, scen, D, check):
+    tz = {x[0]: x[1:] for x in D.get("tz", [])}
+    check("time zones: each host's configured zone is read from its registry (FS01 India from dynamic CSV, DC01 US Pacific from .plaso)",
+          tz.get("FS01", [""])[:2] == ["India Standard Time", "UTC+05:30"] and tz.get("DC01", [""])[:2] == ["Pacific Standard Time", "UTC\u221208:00"], str(D.get("tz")))
+    src = os.path.join(scen, "LNX01_l2tcsv.csv")
+    base, _ = run_inputs(a.exe, [src], os.path.join(a.out, "tz_utc.html"), os.path.join(a.out, "tz_utc.json"))
+    key = lambda L: sorted((f["r"], f["t"], f.get("t2", 0), f["n"]) for f in L["f"])
+    for zone, off in (("Asia/Kolkata", lambda t: dt.timedelta(hours=5, minutes=30)), ("America/Los_Angeles", us_pacific)):
+        p = os.path.join(a.out, "LNX01_l2tcsv_" + zone.split("/")[1] + ".csv")
+        l2t_in_zone(src, p, zone, off)
+        L, _ = run_inputs(a.exe, [p], os.path.join(a.out, "tz.html"), os.path.join(a.out, "tz.json"))
+        w = " ".join(L["files"][0]["warnings"])
+        check(f"time zones: an l2tcsv written in {zone} gives the same findings at the same UTC times as the UTC export",
+              key(L) == key(base) and len(key(base)) > 5 and f"time zone {zone}" in w and "converted to UTC" in w,
+              f"{len(key(L))} vs {len(key(base))}; first diff {next((x for x in zip(key(L), key(base)) if x[0] != x[1]), None)}; {w[:200]}")
+
+
 def check_native(a, scen, D, check):
     evd = os.path.join(HERE, "scenario_evtx")
     hosts = ("WS01", "FS01", "DC01", "WS02")
@@ -134,6 +179,9 @@ def check_native(a, scen, D, check):
     N, _ = run_inputs(a.exe, logs + [lnx], os.path.join(a.out, "native.html"), os.path.join(a.out, "native.json"))
     N2, _ = run_inputs(a.exe, logs + [lnx], os.path.join(a.out, "native2.html"), os.path.join(a.out, "native2.json"))
     nf = [fi for fi in N["files"] if fi.get("logs")]
+    ntz = {x[0]: x[1:] for x in N.get("tz", [])}
+    check("native EVTX: FS01's configured time zone is read from the SYSTEM hive next to its event logs",
+          ntz.get("FS01") == ["India Standard Time", "UTC+05:30", "SYSTEM hive"], str(N.get("tz")))
     check("native EVTX: four hosts read from winevt\\Logs folders, host names from the events, no errors",
           [fi["host"] for fi in nf] == list(hosts) and all(fi["errors"] == 0 and fi["format"].startswith("Windows event logs (native EVTX") for fi in nf),
           str([(fi["host"], fi["format"], fi["errors"]) for fi in nf]))
@@ -349,6 +397,7 @@ def main():
     check("HTML report has no external resources", not ext and "__DATA__" not in html, str(ext[:3]))
     if not a.no_evtx:
         check_native(a, scen, D, check)
+    check_zones(a, scen, D, check)
 
     width = max(len(n) for n, _, _ in results)
     fails = 0

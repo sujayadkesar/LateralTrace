@@ -33,6 +33,7 @@ import datetime as dt
 import json
 import os
 import random
+import re
 import sqlite3
 import struct
 import zlib
@@ -237,6 +238,15 @@ def build(noise_n, seed):
              key="HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Services\\Tcpip\\Parameters\\Interfaces\\{6b1f6c2e-1d2a-4c3b-9e8f-0a1b2c3d4e5f}",
              value=f"DefaultGateway: [REG_MULTI_SZ] [10.10.1.1]  DefaultGatewayMetric: [REG_MULTI_SZ] [0]  EnableDHCP: [REG_DWORD_LE] 0  IPAddress: [REG_MULTI_SZ] [{IPS['FS01']}]  "
                    "NameServer: [REG_SZ] 10.10.1.10  SubnetMask: [REG_MULTI_SZ] [255.255.255.0]")
+    # configured time zones: FS01 in India, DC01 in the US Pacific zone, the others UTC
+    fs01.art(at(0, 5, 1), kind="reg", hive="OS:C:\\Windows\\System32\\config\\SYSTEM",
+             key="HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Control\\TimeZoneInformation",
+             value="ActiveTimeBias: [REG_DWORD_LE] 4294966966  Bias: [REG_DWORD_LE] 4294966966  DaylightBias: [REG_DWORD_LE] 4294967236  "
+                   "DaylightName: [REG_SZ] @tzres.dll,-491  StandardName: [REG_SZ] @tzres.dll,-492  TimeZoneKeyName: [REG_SZ] India Standard Time")
+    dc01.art(at(0, 5, 2), kind="reg", hive="OS:C:\\Windows\\System32\\config\\SYSTEM",
+             key="HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Control\\TimeZoneInformation",
+             value="ActiveTimeBias: [REG_DWORD_LE] 420  Bias: [REG_DWORD_LE] 480  DaylightBias: [REG_DWORD_LE] 4294967236  "
+                   "StandardName: [REG_SZ] @tzres.dll,-212  TimeZoneKeyName: [REG_SZ] Pacific Standard Time")
     ws01.art(at(1, 47, 29), kind="prefetch", exe="PSEXEC64.EXE", path="\\USERS\\SVC_BACKUP\\DOWNLOADS\\PSEXEC64.EXE")
     # RDP onwards to WS02
     proc(ws01, at(2, 4, 0), "svc_backup", L, "C:\\Windows\\System32\\mstsc.exe", "mstsc.exe /v:WS02", parent="C:\\Windows\\explorer.exe")
@@ -323,6 +333,11 @@ def evtx_message(p):
             f"Strings: {p['strings']!r} Hostname: {p['computer']} Record Number: {p['record']} Event Level: 0 Message string: {MSG.get(eid, '')}")
 
 
+def reg_values(text):
+    """'Name: [REG_X] data  Name2: ...' -> [[name, type, data], ...], as plaso stores a key's values."""
+    return [[m.group(1), m.group(2), m.group(3).strip()] for m in re.finditer(r"(\w+): \[(REG_\w+)\] (.*?)(?=\s+\w+: \[REG_|$)", text)]
+
+
 def art_view(host, p):
     """(source, source_long, parser, data_type, display_name, message, desc, attrs)"""
     k = p["kind"]
@@ -332,7 +347,7 @@ def art_view(host, p):
         msg = f"Prefetch [{p['exe']}] was executed - run count 1 path hints: {p['path']} hash: 0x1A2B3C4D volume: 1 [serial number: 0x5E6F7A8B, device path: \\VOLUME{{01d9a1b2c3d4e5f6-12345678}}]"
         return ("LOG", "WinPrefetch", "prefetch", "windows:prefetch:execution", f"OS:C:\\Windows\\Prefetch\\{p['exe']}-1A2B3C4D.pf", msg, "Last Time Executed", {"executable": p["exe"], "path_hints": [p["path"]], "run_count": 1})
     if k == "reg":
-        return ("REG", "Registry Key", "winreg/winreg_default", "windows:registry:key_value", p.get("hive", "OS:C:\\Users\\svc_backup\\NTUSER.DAT"), f"[{p['key']}] {p['value']}", "Content Modification Time", {"key_path": p["key"]})
+        return ("REG", "Registry Key", "winreg/winreg_default", "windows:registry:key_value", p.get("hive", "OS:C:\\Users\\svc_backup\\NTUSER.DAT"), f"[{p['key']}] {p['value']}", "Content Modification Time", {"key_path": p["key"], "values": reg_values(p["value"])})
     if k == "teamviewer":
         return ("LOG", "TeamViewer connections incoming", "text/teamviewer_connections_incoming", "teamviewer:connections_incoming:entry", "OS:C:\\Program Files\\TeamViewer\\Connections_incoming.txt",
                 p["text"], "Start Time", p["attrs"])
@@ -488,6 +503,8 @@ def system_hive(name, ip, gateway):
     return {
         "Select": [("Current", *ew.reg_dword(1)), ("Default", *ew.reg_dword(1))],
         "ControlSet001\\Control\\ComputerName\\ComputerName": [("ComputerName", *ew.reg_sz(name))],
+        "ControlSet001\\Control\\TimeZoneInformation": [("Bias", *ew.reg_dword(0xFFFFFEB6)), ("StandardName", *ew.reg_sz("@tzres.dll,-492")),
+                                                         ("TimeZoneKeyName", *ew.reg_sz("India Standard Time"))],
         tcpip: [("EnableDHCP", *ew.reg_dword(0)), ("IPAddress", *ew.reg_multi_sz([ip])), ("SubnetMask", *ew.reg_multi_sz(["255.255.255.0"])),
                 ("DefaultGateway", *ew.reg_multi_sz([gateway])), ("NameServer", *ew.reg_sz("10.10.1.10"))],
         "ControlSet001\\Services\\Tcpip\\Parameters\\Interfaces\\{00000000-0000-0000-0000-000000000001}": [("EnableDHCP", *ew.reg_dword(1)), ("DhcpIPAddress", *ew.reg_sz("0.0.0.0"))],

@@ -20,6 +20,7 @@ mod report;
 mod rules;
 mod sqlite;
 mod story;
+mod tz;
 mod util;
 
 use std::path::{Path, PathBuf};

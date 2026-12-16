@@ -459,6 +459,16 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
     }
     info.min_ts = out.min_ts;
     info.max_ts = out.max_ts;
+    for (zone, z) in &out.l2t_zones {
+        info.warnings.push(if z.converted {
+            format!("dates and times in this l2tcsv are in time zone {} (its timezone column); {} rows were converted to UTC ({})", zone, z.rows, z.how)
+        } else {
+            format!(
+                "dates and times in this l2tcsv are in time zone {} (its timezone column), which could not be converted to UTC: {}. {} rows keep the time as written and can be off by that zone's offset; export l2tcsv in UTC (psort's default) or use json_line or dynamic CSV",
+                zone, z.how, z.rows
+            )
+        });
+    }
     if out.ts_outliers > 0 {
         info.warnings.push(format!(
             "{} row(s) carry an implausible timestamp (before 1995 or more than a year ahead, e.g. 1601/1970/9999 defaults); they are excluded from the time span",
@@ -655,6 +665,7 @@ fn worker(file_idx: u32, rx: Arc<Mutex<Receiver<Batch>>>, engine: Arc<Engine>, l
             prog.findings.fetch_add(added as u64, Ordering::Relaxed);
         }
     }
+    out.l2t_zones = crate::tz::take_stats();
     out
 }
 
@@ -821,6 +832,11 @@ fn evtx_hive(path: &Path, file_idx: u32, info: &mut FileInfo, out: &mut Out) {
                         out.netcfg.push(NetCfg { host: String::new(), file: file_idx, ip: ip.clone(), kind, ts: if *ts == 0 { NO_TS } else { evtxfile::filetime_us(*ts) } });
                     }
                 }
+                if cn.is_empty() || info.host.is_empty() || cn == info.host {
+                    if let Some((name, bias)) = &net.time_zone {
+                        out.tzcfg.push(TzCfg { host: String::new(), file: file_idx, name: name.clone(), bias: *bias, source: "SYSTEM hive" });
+                    }
+                }
             }
             None => info.warnings.push(format!("{} is not a readable SYSTEM hive; the host's own address is unknown", hp.display())),
         }
@@ -916,10 +932,18 @@ fn s(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// l2tcsv: date and time are written in the zone of the `timezone` column (UTC by default).
+fn l2t_ts(r: &csv::ByteRecord, l: &Layout) -> i64 {
+    match parse_l2t(&s(csv_get(r, l, "date")), &s(csv_get(r, l, "time"))) {
+        Some(t) => crate::tz::l2t_to_utc(csv_get(r, l, "timezone"), t),
+        None => NO_TS,
+    }
+}
+
 /// Timestamp of a CSV row, for rows the prefilter skips (file time span only).
 fn csv_ts(r: &csv::ByteRecord, l: &Layout) -> i64 {
     if l.l2t {
-        return parse_l2t(&s(csv_get(r, l, "date")), &s(csv_get(r, l, "time"))).unwrap_or(NO_TS);
+        return l2t_ts(r, l);
     }
     let dt = csv_get(r, l, "datetime");
     let dt = if dt.is_empty() { csv_get(r, l, "date") } else { dt };
@@ -952,7 +976,7 @@ fn json_ts(line: &[u8]) -> i64 {
 fn csv_rec<'a>(file: u32, r: &'a csv::ByteRecord, row: u64, line: u64, l: &'a Layout) -> Rec<'a> {
     let (ts, ts_desc, parser, source_long, display_name, message, hostname, username);
     if l.l2t {
-        ts = parse_l2t(&s(csv_get(r, l, "date")), &s(csv_get(r, l, "time"))).unwrap_or(NO_TS);
+        ts = l2t_ts(r, l);
         ts_desc = s(csv_get(r, l, "type"));
         parser = s(csv_get(r, l, "format"));
         source_long = s(csv_get(r, l, "sourcetype"));

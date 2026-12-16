@@ -274,6 +274,12 @@ pub fn build_json(a: &Analysis, meta: &Meta) -> String {
         j.obj().ks("ip", &n.ip).ks("host", &n.host).ks("kind", n.kind).ki("first", n.first).ki("last", n.last).end_obj();
     }
     j.end_arr();
+    // each host's configured time zone: [host, TimeZoneKeyName, "UTC+05:30" or "", source]
+    j.key("tz").arr();
+    for t in &a.tz {
+        j.arr().str(&t.host).str(&t.name).str(&t.bias.map(crate::tz::bias_label).unwrap_or_default()).str(t.source).end_arr();
+    }
+    j.end_arr();
     // chains
     j.key("chains").arr();
     for c in &a.chains {

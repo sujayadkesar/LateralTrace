@@ -449,7 +449,7 @@ pub fn triggers() -> Vec<String> {
         "robocopy", "admin$", "c$", "ipc$", "ngrok", "cloudflared", "chisel", "frpc", "rclone", "certutil", "bitsadmin", "nltest", "adfind", "sharphound", "bloodhound", "crackmapexec",
         "netexec", "impacket", "secretsdump", "wmiexec", "smbexec", "atexec", "dcomexec", "mmc20", "shellwindows", "shellbrowserwindow", "gettypefrom", "portproxy", "advfirewall",
         "enable-psremoting", "winrm", "megasync", "megacmd", "plink", "scp", "sftp", "lazagne", "nanodump", "reg save", "vssadmin", "ntdsutil", "wce.exe", "pwdump", "new-localuser",
-        "add-localgroupmember", "new-aduser", "add-adgroupmember", "set-mppreference", "disablerealtime", "wdigest", "parameters\\interfaces",
+        "add-localgroupmember", "new-aduser", "add-adgroupmember", "set-mppreference", "disablerealtime", "wdigest", "parameters\\interfaces", "control\\timezoneinformation",
     ]
     .iter()
     .map(|s| s.to_string())

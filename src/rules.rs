@@ -18,6 +18,9 @@ pub struct Out {
     pub logoffs: Vec<Logoff>,
     pub procs: Vec<ProcRec>,
     pub netcfg: Vec<NetCfg>,
+    pub tzcfg: Vec<TzCfg>,
+    /// l2tcsv time zones met (timezone column) and how they were converted
+    pub l2t_zones: std::collections::BTreeMap<String, crate::tz::ZoneUse>,
     pub host_counts: HashMap<String, u64>,
     /// plaso "hostname" values (l2tcsv host column, json_line/plaso hostname); second choice
     /// for attributing a timeline when it has no event-log Computer field.
@@ -42,6 +45,15 @@ impl Out {
         self.logoffs.extend(o.logoffs);
         self.procs.extend(o.procs);
         self.netcfg.extend(o.netcfg);
+        self.tzcfg.extend(o.tzcfg);
+        for (k, v) in o.l2t_zones {
+            let e = self.l2t_zones.entry(k).or_default();
+            e.rows += v.rows;
+            e.converted = v.converted;
+            if e.how.is_empty() {
+                e.how = v.how;
+            }
+        }
         for (k, v) in o.host_counts {
             *self.host_counts.entry(k).or_insert(0) += v;
         }
@@ -2106,6 +2118,11 @@ impl Engine {
                 out.netcfg.push(NetCfg { host: norm_host(&rec.hostname), file: rec.file, ip, kind, ts: rec.ts });
             }
         }
+        if kl.ends_with("\\control\\timezoneinformation") || (key.is_empty() && low.contains("control\\timezoneinformation")) {
+            if let Some((name, bias)) = tz_info(text) {
+                out.tzcfg.push(TzCfg { host: norm_host(&rec.hostname), file: rec.file, name, bias, source: "registry" });
+            }
+        }
         let user_from_key = || -> String {
             // HKEY_CURRENT_USER is ambiguous; use NTUSER path from display_name when available
             let d = rec.display_name.to_ascii_lowercase();
@@ -2643,6 +2660,59 @@ pub(crate) fn winrm_client(uri: &str) -> Option<(String, String)> {
     Some((who, ip.trim_start_matches("::ffff:").to_string()))
 }
 
+/// One value of a registry key text: `Name: [REG_SZ] value` (CSV/l2tcsv message) or
+/// `["Name", "REG_SZ", "value"]` (json_line / .plaso values). Whole names only.
+pub(crate) fn reg_value(text: &str, name: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(p) = text[from..].find(name) {
+        let at = from + p;
+        from = at + name.len();
+        if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let rest = &text[from..];
+        if rest.as_bytes().first().map(|c| c.is_ascii_alphanumeric()).unwrap_or(true) {
+            continue;
+        }
+        let sep = |c: char| c == ':' || c == '"' || c == ',' || c == ' ' || c == '\'';
+        let mut rest = rest.trim_start_matches(sep);
+        if let Some(r) = rest.strip_prefix("[REG_") {
+            rest = &r[r.find(']').map(|i| i + 1).unwrap_or(0)..];
+        } else if rest.starts_with("REG_") {
+            rest = &rest[rest.find(|c: char| c == '"' || c == '\'' || c == ' ').unwrap_or(rest.len())..];
+        }
+        let rest = rest.trim_start_matches(sep);
+        let mut end = rest.len().min(200);
+        for m in ["\"", "'", "  "] {
+            if let Some(i) = rest.find(m) {
+                end = end.min(i);
+            }
+        }
+        if let Some(i) = rest.find(": [REG_") {
+            end = end.min(rest[..i].rfind(' ').unwrap_or(0));
+        }
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let v = rest[..end].trim().trim_end_matches(']').trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// A host's time zone from its `Control\\TimeZoneInformation` key: key name and standard bias.
+pub(crate) fn tz_info(text: &str) -> Option<(String, Option<i32>)> {
+    let name = reg_value(text, "TimeZoneKeyName").or_else(|| reg_value(text, "StandardName").filter(|s| !s.starts_with('@')))?;
+    let bias = reg_value(text, "Bias").and_then(|v| {
+        let v = v.trim();
+        let n = if let Some(h) = v.strip_prefix("0x") { i64::from_str_radix(h, 16).ok() } else { v.parse::<i64>().ok() }?;
+        Some(n as u32 as i32)
+    });
+    Some((name, bias))
+}
+
 /// IPv4 addresses configured on an interface, from a registry key text such as
 /// `[..\\Tcpip\\Parameters\\Interfaces\\{guid}] IPAddress: [REG_MULTI_SZ] [10.0.0.5]  DefaultGateway: [REG_MULTI_SZ] [10.0.0.1] ...`
 /// (CSV/l2tcsv) or the JSON `values` list of json_line / .plaso.
@@ -2684,6 +2754,13 @@ pub(crate) fn interface_ips(text: &str) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_zone_key() {
+        let csv = "[HKEY_LOCAL_MACHINE\\System\\ControlSet001\\Control\\TimeZoneInformation] ActiveTimeBias: [REG_DWORD_LE] 4294966966 Bias: [REG_DWORD_LE] 4294966966 DaylightBias: [REG_DWORD_LE] 4294967236 DaylightName: [REG_SZ] @tzres.dll,-491 DynamicDaylightTimeDisabled: [REG_DWORD_LE] 0 StandardBias: [REG_DWORD_LE] 0 StandardName: [REG_SZ] @tzres.dll,-492 TimeZoneKeyName: [REG_SZ] India Standard Time";
+        assert_eq!(tz_info(csv), Some(("India Standard Time".to_string(), Some(-330))));
+        let js = r#"[["ActiveTimeBias", "REG_DWORD_LE", "420"], ["Bias", "REG_DWORD_LE", "480"], ["TimeZoneKeyName", "REG_SZ", "Pacific Standard Time"]]"#;
+        assert_eq!(tz_info(js), Some(("Pacific Standard Time".to_string(), Some(480))));
+    }
     #[test]
     fn status_codes() {
         assert!(zero_status("0x0") && zero_status("0x00000000") && zero_status(" 0 "));

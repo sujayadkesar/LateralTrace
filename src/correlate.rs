@@ -77,6 +77,14 @@ pub struct Resolution {
 
 /// An analysed host's own address or default gateway (registry interface configuration).
 #[derive(Clone, Debug)]
+pub struct HostTz {
+    pub host: String,
+    pub name: String,
+    pub bias: Option<i32>,
+    pub source: &'static str,
+}
+
+#[derive(Clone, Debug)]
 pub struct NetAddr {
     pub ip: String,
     pub host: String,
@@ -150,6 +158,8 @@ pub struct Analysis {
     /// findings dropped because plaso wrote the same event-log record more than once
     pub dup_records: u64,
     pub net: Vec<NetAddr>,
+    /// each analysed host's configured time zone
+    pub tz: Vec<HostTz>,
     pub rows: u64,
     pub min_ts: i64,
     pub max_ts: i64,
@@ -307,6 +317,17 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             e.1 = max_ts(e.1, n.ts);
         }
     }
+    let mut tz_map: BTreeMap<(String, String), (Option<i32>, &'static str)> = BTreeMap::new();
+    for t in &out.tzcfg {
+        let h = if !t.host.is_empty() { t.host.clone() } else { files.get(t.file as usize).map(|f| f.host.clone()).unwrap_or_default() };
+        if !h.is_empty() {
+            let e = tz_map.entry((h, t.name.clone())).or_insert((t.bias, t.source));
+            if e.0.is_none() {
+                e.0 = t.bias;
+            }
+        }
+    }
+    let tz: Vec<HostTz> = tz_map.into_iter().map(|((host, name), (bias, source))| HostTz { host, name, bias, source }).collect();
     let net: Vec<NetAddr> = net_map.into_iter().map(|((ip, kind, host), (first, last))| NetAddr { ip, host, kind, first, last }).collect();
     let mut own: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for n in net.iter().filter(|n| n.kind == "own") {
@@ -1318,6 +1339,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         machine_logons: out.machine_logons,
         dup_records,
         net,
+        tz,
         rows,
         min_ts: min_t,
         max_ts: max_t,

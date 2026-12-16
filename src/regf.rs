@@ -196,6 +196,8 @@ pub struct SystemNet {
     pub control_set: String,
     /// (kind: "static" | "dhcp" | "gateway", ip, interface key last-written FILETIME)
     pub addrs: Vec<(&'static str, String, u64)>,
+    /// configured time zone: TimeZoneKeyName and standard bias in minutes (UTC = local + bias)
+    pub time_zone: Option<(String, Option<i32>)>,
 }
 
 /// Read the current control set's computer name and interface addresses.
@@ -225,7 +227,11 @@ pub fn system_net(h: &Hive) -> Option<SystemNet> {
             }
         }
     }
-    Some(SystemNet { computer_name, control_set: cs, addrs })
+    let time_zone = h.subkey(csk, "Control").and_then(|k| h.subkey(k, "TimeZoneInformation")).and_then(|k| {
+        let name = h.string(k, "TimeZoneKeyName").or_else(|| h.string(k, "StandardName").filter(|s| !s.starts_with('@')))?;
+        Some((name, h.dword(k, "Bias").map(|b| b as i32)))
+    });
+    Some(SystemNet { computer_name, control_set: cs, addrs, time_zone })
 }
 
 fn usable_ipv4(s: &str) -> bool {

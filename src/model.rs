@@ -318,6 +318,20 @@ impl Finding {
     }
 }
 
+/// A host's configured Windows time zone (`Control\\TimeZoneInformation`).
+#[derive(Clone, Debug)]
+pub struct TzCfg {
+    /// host named by the record (plaso hostname); empty = the host of the input
+    pub host: String,
+    pub file: u32,
+    /// TimeZoneKeyName, e.g. "India Standard Time"
+    pub name: String,
+    /// standard-time bias in minutes (UTC = local time + bias)
+    pub bias: Option<i32>,
+    /// "registry" (plaso timeline) or "SYSTEM hive"
+    pub source: &'static str,
+}
+
 /// A host's own network configuration from the registry (Tcpip\\Parameters\\Interfaces).
 #[derive(Clone, Debug)]
 pub struct NetCfg {
