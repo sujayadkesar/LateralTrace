@@ -291,7 +291,7 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - log clearing, TeamViewer, rclone and a chisel tunnel.
 
   Benign noise is mixed in, including machine-account logons that must be ignored.
-- **`testdata/verify_report.py`** runs the analyser and makes 83 checks:
+- **`testdata/verify_report.py`** runs the analyser and makes 84 checks:
   - every detection and edge;
   - first access and the `203.0.113.45 → WS01 → FS01 → DC01` pivot chain;
   - host and account summaries, story references and evidence;
@@ -299,6 +299,7 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - run-to-run determinism;
   - that the HTML has no external resources, includes the forensic report export, and that its packed data unpacks to exactly the analysis;
   - time zones: each host's configured zone from CSV, `.plaso` and the SYSTEM hive, and l2tcsv exports in Asia/Kolkata and America/Los_Angeles giving the same findings at the same UTC times as the UTC export;
+  - RDP client server names as Windows logs them: an address with a trailing dot and mistyped addresses reach the right target;
   - native event logs: every record reads exactly as Windows' event log API renders it (on Windows), every event-log finding, edge and the pivot chain of the plaso run are found again from the `.evtx` folders, evidence cites log and record, and damaged logs are handled: a record recovered from a cleared log, a corrupted record, a truncated copy, empty and non-EVTX files.
 
 Every push and pull request is built and tested by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)); pushing a `v*` tag publishes the release with the exe and its SHA-256 ([`release.yml`](.github/workflows/release.yml)).

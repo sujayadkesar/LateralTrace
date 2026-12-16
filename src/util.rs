@@ -315,7 +315,8 @@ impl Jw {
 // ---------------------------------------------------------------------------
 
 /// Normalise an address string: strips brackets, `::ffff:` prefix, an IPv4 `:port`
-/// suffix and surrounding junk. Returns "" when it is not an IP address.
+/// suffix, a trailing DNS root dot ("10.1.2.3.", as the RDP client logs some
+/// server names) and surrounding junk. Returns "" when it is not an IP address.
 pub fn norm_ip(s: &str) -> String {
     let mut t = s.trim().trim_matches(|c| c == '[' || c == ']' || c == '"' || c == '\'' || c == '(' || c == ')');
     if t.is_empty() || t == "-" {
@@ -338,6 +339,8 @@ pub fn norm_ip(s: &str) -> String {
     }
     // zone id
     let t = t.split('%').next().unwrap_or(t);
+    // trailing root dot of a fully qualified name: "10.1.2.3." is 10.1.2.3
+    let t = t.trim_end_matches('.');
     match t.parse::<IpAddr>() {
         Ok(ip) => {
             if ip.is_unspecified() {
@@ -380,8 +383,28 @@ pub fn is_external_ip(ip: &str) -> bool {
     is_ip(ip) && !is_private_ip(ip)
 }
 
+/// A dotted all-number value that is not a valid IP address, such as a mistyped
+/// server name ("10.1.2.300", "10.1..5"), with any `:port` and trailing dots
+/// removed. None for anything else.
+pub fn malformed_ip(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '[' || c == ']');
+    let t = match t.rsplit_once(':') {
+        Some((a, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && !a.contains(':') => a,
+        _ => t,
+    };
+    let t = t.trim_end_matches('.');
+    let numeric = t.contains('.') && t.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) && t.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if numeric && norm_ip(t).is_empty() {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
 /// Host key: upper-case short NetBIOS-like name ("ws01.corp.local" -> "WS01").
 /// IP addresses are returned normalised. Empty for local / placeholder values.
+/// A dotted all-number value that is not a valid address is kept whole (it is
+/// not a DNS name, so its first label is not a host name).
 pub fn norm_host(s: &str) -> String {
     let t = s.trim().trim_start_matches('\\').trim_matches(|c| c == '"' || c == '\'' || c == '[' || c == ']');
     if t.is_empty() || t == "-" || t == "?" {
@@ -394,6 +417,9 @@ pub fn norm_host(s: &str) -> String {
     let low = t.to_ascii_lowercase();
     if low == "localhost" || low == "local" || low == "." || low == "unknown" || low == "n/a" || low == "null" {
         return String::new();
+    }
+    if let Some(m) = malformed_ip(t) {
+        return m;
     }
     // keep only sane host characters
     let short = t.split('.').next().unwrap_or(t);
@@ -521,6 +547,21 @@ mod tests {
         assert_eq!(norm_host("::ffff:10.1.2.3"), "10.1.2.3");
         assert_eq!(norm_host("127.0.0.1"), "");
         assert_eq!(norm_ip("10.0.0.5:51234"), "10.0.0.5");
+        // the RDP client logs some server names with the DNS root dot
+        assert_eq!(norm_ip("10.10.1.22."), "10.10.1.22");
+        assert_eq!(norm_host("10.10.1.22."), "10.10.1.22");
+        assert_eq!(norm_host("10.10.1.22.:3389"), "10.10.1.22");
+        assert_eq!(norm_host("fs01.corp.local."), "FS01");
+        // mistyped addresses stay whole instead of becoming host "10"
+        assert_eq!(norm_host("10.10.1.300"), "10.10.1.300");
+        assert_eq!(norm_host("10.10..30"), "10.10..30");
+        assert_eq!(norm_host("10.10.1.300."), "10.10.1.300");
+        assert_eq!(norm_host("10.10.1.300:3389"), "10.10.1.300");
+        assert_eq!(malformed_ip("10.10.1.22."), None);
+        assert_eq!(malformed_ip("ws01.corp.local"), None);
+        assert_eq!(malformed_ip("1N14200370"), None);
+        // a numeric first label of a real DNS name is still the short name
+        assert_eq!(norm_host("123.corp.local"), "123");
         assert!(is_external_ip("8.8.8.8"));
         assert!(!is_external_ip("10.0.0.1"));
     }

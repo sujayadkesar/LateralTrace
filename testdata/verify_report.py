@@ -154,6 +154,35 @@ def check_zones(a, scen, D, check):
               f"{len(key(L))} vs {len(key(base))}; first diff {next((x for x in zip(key(L), key(base)) if x[0] != x[1]), None)}; {w[:200]}")
 
 
+def check_rdp_targets(a, scen, check):
+    """RDP client server names as Windows logs them: a trailing DNS root dot ("10.1.2.3.")
+    and mistyped addresses must not be cut to their first label (host "10")."""
+    src = os.path.join(scen, "WS01_dynamic.csv")
+    with open(src, encoding="utf-8", newline="") as fh:
+        lines = fh.read().splitlines()
+    row = next(l for l in lines if "ClientActiveXCore" in l and "Strings: ['WS02'" in l)
+    typed = [("10.10.1.22.", "10.10.1.22", ""), ("ws02.corp.local.", "", "WS02"), ("10.10.1.2222", "", "10.10.1.2222"), ("10.10..22", "", "10.10..22")]
+    extra = []
+    for k, (v, _, _) in enumerate(typed):
+        r = row.replace("Strings: ['WS02'", "Strings: ['%s'" % v).replace("2026-03-14T02:04:01", "2026-03-14T02:03:%02d" % (10 + k))
+        extra.append(re.sub(r"Record Number: \d+", "Record Number: %d" % (9000 + k), r))
+    p = os.path.join(a.out, "WS01_rdptargets_dynamic.csv")
+    with open(p, "w", encoding="utf-8", newline="") as fh:
+        fh.write("\n".join([lines[0]] + extra + [l for l in lines[1:] if l]) + "\n")
+    L, _ = run_inputs(a.exe, [p], os.path.join(a.out, "rdp.html"), os.path.join(a.out, "rdp.json"))
+    got = {f.get("tg"): f for f in L["f"] if f["r"] == "RDPCLIENT" and f.get("e") == 1024}
+    bad = []
+    for v, ip, host in typed:
+        f = got.get(v)
+        if not f or f.get("di", "") != ip or f.get("dh", "") != host:
+            bad.append((v, f and (f.get("di"), f.get("dh"))))
+    mis = got.get("10.10.1.2222") or {}
+    labels = {n["label"] for n in L["nodes"]}
+    check("RDP client targets: a server name with a trailing dot (10.10.1.22.) is that IP; mistyped addresses stay whole, never host \"10\"",
+          not bad and "10" not in labels and "10.10.1.2222" in labels and any("not a valid IP address" in w for w in mis.get("why", [])),
+          f"{bad}; labels {sorted(l for l in labels if l[:1].isdigit())[:8]}; why {mis.get('why')}")
+
+
 def unpack_report(html):
     """The data packed in an HTML report: (core, findings without raw, raw fields per finding)."""
     import base64
@@ -436,6 +465,7 @@ def main():
     if not a.no_evtx:
         check_native(a, scen, D, check)
     check_zones(a, scen, D, check)
+    check_rdp_targets(a, scen, check)
 
     width = max(len(n) for n, _, _ in results)
     fails = 0

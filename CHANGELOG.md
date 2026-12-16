@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.1
+
+### Fixes
+- **RDP targets logged with a trailing dot** (the RDP client writes some server names as fully qualified names, e.g. `10.1.2.3.`) were cut at the first dot and shown as a host named `10` in the propagation map, the attack flow and the tables. They are now read as the IP address (`10.1.2.3`) and join that address's other connections.
+- **Mistyped server names** such as `10.1.2.300` or `10.1..5` were also cut to `10`, so different targets were merged into one host. A dotted all-number value that is not a valid address is now kept whole as it was entered, and its finding says that the name is not a valid IP address.
+
+### Tests
+- `verify_report.py` makes 84 checks: RDP client events with a trailing-dot address, a trailing-dot host name and two mistyped addresses must each reach the right target, with no host named `10`.
+
 ## 2.3.0
 
 ### Large cases open in the browser

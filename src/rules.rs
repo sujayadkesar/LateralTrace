@@ -481,6 +481,9 @@ impl Engine {
                         f.dst_ip = ip;
                     } else {
                         f.dst_host = norm_host(&v);
+                        if malformed_ip(&v).is_some() {
+                            f.reason(format!("the server name as entered ({}) is not a valid IP address", v));
+                        }
                     }
                     f.method = "RDP";
                     f.target = v;
