@@ -186,6 +186,9 @@ pub struct Evidence {
     pub ts_desc: String,
     /// original plaso fields, in original order
     pub raw: Vec<(String, String)>,
+    /// event-log records: the record's own creation time (TimeCreated, µs), 0 when unknown.
+    /// Part of the record identity: a log that was cleared restarts its record numbers.
+    pub rec_time: i64,
 }
 
 #[derive(Clone, Debug)]

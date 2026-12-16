@@ -221,15 +221,18 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     // ---- 1. deterministic order
     out.findings.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.ev.file.cmp(&b.ev.file)).then(a.ev.row.cmp(&b.ev.row)).then(a.rule.cmp(b.rule)).then(a.title.cmp(&b.title)));
     // ---- 1b. one event-log record, one finding: newer plaso versions write every evtx record
-    // once per timestamp ("Creation Time" and "Content Modification Time"), which would
-    // double every count. The record identity is file + log + provider + event ID + record number.
+    // once per timestamp ("Creation Time" and "Content Modification Time"), and a record
+    // recovered from unused space can repeat a live one; either would double every count.
+    // The record identity is file + log + provider + event ID + record number + the record's
+    // own creation time (when known): a cleared log restarts its record numbers, so an older
+    // recovered record can share its number with a different, later event.
     let before = out.findings.len();
     {
-        let mut seen: HashSet<(u32, String, &'static str, String)> = HashSet::new();
-        out.findings.retain(|f| !f.ev.log_source.contains(" | record ") || seen.insert((f.ev.file, f.ev.log_source.clone(), f.rule, f.title.clone())));
+        let mut seen: HashSet<(u32, String, &'static str, String, i64)> = HashSet::new();
+        out.findings.retain(|f| !f.ev.log_source.contains(" | record ") || seen.insert((f.ev.file, f.ev.log_source.clone(), f.rule, f.title.clone(), f.ev.rec_time)));
         out.procs.sort_by(|a, b| a.ev.file.cmp(&b.ev.file).then(a.ev.row.cmp(&b.ev.row)));
-        let mut seen_p: HashSet<(u32, String)> = HashSet::new();
-        out.procs.retain(|p| !p.ev.log_source.contains(" | record ") || seen_p.insert((p.ev.file, p.ev.log_source.clone())));
+        let mut seen_p: HashSet<(u32, String, i64)> = HashSet::new();
+        out.procs.retain(|p| !p.ev.log_source.contains(" | record ") || seen_p.insert((p.ev.file, p.ev.log_source.clone(), p.ev.rec_time)));
     }
     let dup_records = (before - out.findings.len()) as u64;
     if dup_records > 0 {

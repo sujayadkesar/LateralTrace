@@ -319,6 +319,20 @@ pub fn parse_xml(xml: &str, e: &mut Evtx) {
 /// Record view from natively rendered event XML (see `evtxfile`): named fields
 /// from the XML, plus every `<Data>` value in order (empty ones included) as the
 /// positional strings, matching plaso's `strings` attribute.
+/// The record's creation time from its XML (`<TimeCreated SystemTime="…"/>`), µs since 1970.
+pub fn time_created(xml: &str) -> Option<i64> {
+    let i = xml.find("<TimeCreated")?;
+    let rest = &xml[i..xml.len().min(i + 200)];
+    let j = rest.find("SystemTime=")? + "SystemTime=".len();
+    let q = rest[j..].chars().next()?;
+    if q != '"' && q != '\'' {
+        return None;
+    }
+    let v = &rest[j + 1..];
+    let end = v.find(q)?;
+    crate::util::parse_iso(&v[..end]).filter(|&t| t != 0)
+}
+
 pub fn from_native(xml: &str) -> Evtx {
     let mut e = Evtx::default();
     parse_xml(xml, &mut e);
@@ -715,6 +729,14 @@ mod tests {
         assert_eq!(v, vec!["S-1-5-18", "A\\B", "it's", ""]);
         assert_eq!(&"['S-1-5-18', 'A\\\\B', \"it's\", None] tail"[n..], " tail");
     }
+    #[test]
+    fn record_time_created() {
+        let x = "<Event><System><EventID>4624</EventID><TimeCreated SystemTime=\"2026-03-14T05:30:01.1234567Z\"/></System></Event>";
+        assert_eq!(time_created(x), crate::util::parse_iso("2026-03-14T05:30:01.123456Z"));
+        assert_eq!(time_created("<Event><System><TimeCreated SystemTime='2026-03-14T05:30:01Z'/></System></Event>"), crate::util::parse_iso("2026-03-14T05:30:01Z"));
+        assert_eq!(time_created("<Event/>"), None);
+    }
+
     #[test]
     fn native_values() {
         let x = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>4624</EventID><EventRecordID>7</EventRecordID><Channel>Security</Channel><Computer>WS1.corp.local</Computer><Security/></System><EventData><Data Name='TargetUserName'>bob</Data><Data Name='Empty'></Data><Data Name='Gone'/><Data Name='IpAddress'>10.0.0.5</Data><Data Name='Cmd'>a &amp; b</Data></EventData></Event>";

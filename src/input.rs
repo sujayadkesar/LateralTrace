@@ -226,6 +226,11 @@ impl<'a> Rec<'a> {
             parser: self.parser.clone(),
             ts_desc: self.ts_desc.clone(),
             raw: self.raw(),
+            rec_time: match &self.raw_src {
+                RawSrc::Evtx(r, _) => evtxfile::filetime_us(r.created),
+                _ if self.evtx.is_some() => self.attr("xml_string").and_then(|x| crate::evtx::time_created(&x)).unwrap_or(0),
+                _ => 0,
+            },
         }
     }
 

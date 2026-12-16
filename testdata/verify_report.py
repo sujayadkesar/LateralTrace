@@ -189,7 +189,10 @@ def check_native(a, scen, D, check):
     old = [f for f in L["f"] if f.get("si") == "198.51.100.77" and f.get("u") == "old_admin" and f.get("ty") == 10]
     new = [f for f in L["f"] if f.get("si") == "198.51.100.99" and f.get("u") == "lab_admin" and f.get("ty") == 10]
     check("damaged logs: an RDP logon left in unused space (cleared log) is recovered and marked as recovered", old and rec(old[0]).startswith("true"), json.dumps(old)[:300])
-    check("damaged logs: the live RDP logon is found and not marked recovered", new and not rec(new[0]), json.dumps(new)[:300])
+    live = [f for f in new if not rec(f)]
+    check("damaged logs: the live RDP logon is found and not marked recovered", len(live) == 1, json.dumps(new)[:300])
+    check("damaged logs: an older recovered record that reuses the live record's number (cleared log) stays a finding of its own",
+          len(new) == 2 and len({f["t"] for f in new}) == 2 and sum(1 for f in new if rec(f).startswith("true")) == 1, json.dumps([(f["t"], rec(f)) for f in new]))
     check("damaged logs: empty and non-EVTX files are skipped with a warning", "Empty.evtx: skipped" in w and "NotAnEventLog.evtx: skipped" in w, w[:300])
     check("damaged logs: a corrupted record and a wiped record header cost only those records (118 of 120, none mislabelled recovered)",
           lg.get("System.evtx", [0, 0, 0, 1])[2:4] == [118, 0] and "System.evtx: 2 damaged record(s)" in w, str(lg.get("System.evtx")))

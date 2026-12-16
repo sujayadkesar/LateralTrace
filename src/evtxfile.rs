@@ -12,7 +12,7 @@
 //! Records left in a chunk's unused space (overwritten or cleared logs) are
 //! carved and marked as recovered, like plaso does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -112,7 +112,8 @@ pub fn parse_chunk(buf: &[u8], recover: bool) -> ChunkOut {
         return out;
     }
     let mut ctx = Ctx::new(buf);
-    let mut live: HashSet<u64> = HashSet::new();
+    // record number -> (created, written) of the records read so far in this chunk
+    let mut live: HashMap<u64, (u64, u64)> = HashMap::new();
     let header_ok = &buf[0..8] == b"ElfChnk\0";
     let mut carve_from = 512usize;
     // records found by scanning before this offset are in use (found again after a
@@ -136,7 +137,7 @@ pub fn parse_chunk(buf: &[u8], recover: bool) -> ChunkOut {
             }
             match ctx.record(p, size, false) {
                 Ok(r) => {
-                    live.insert(r.id);
+                    live.insert(r.id, (r.created, r.written));
                     out.records.push(r);
                 }
                 Err(e) => out.err(format!("record {}: {}", rd_u64(buf, p + 8).unwrap_or(0), e)),
@@ -162,17 +163,19 @@ pub fn parse_chunk(buf: &[u8], recover: bool) -> ChunkOut {
             if rd_u32(buf, p) == Some(RECORD_MAGIC) {
                 let size = rd_u32(buf, p + 4).unwrap_or(0) as usize;
                 if size >= 32 && size % 8 == 0 && p + size <= CHUNK_SIZE && rd_u32(buf, p + size - 4) == Some(size as u32) {
-                    let id = rd_u64(buf, p + 8).unwrap_or(0);
-                    if !live.contains(&id) {
-                        if let Ok(r) = ctx.record(p, size, p >= live_end) {
-                            // a carved record is kept only when it renders as an event whose
-                            // EventRecordID matches its header: stale references fail this
-                            if (r.created != 0 || r.written != 0) && r.xml.contains(&format!("<EventRecordID>{}</EventRecordID>", r.id)) {
-                                live.insert(r.id);
+                    if let Ok(r) = ctx.record(p, size, p >= live_end) {
+                        // a carved record is kept only when it renders as an event whose
+                        // EventRecordID matches its header: stale references fail this
+                        if (r.created != 0 || r.written != 0) && r.xml.contains(&format!("<EventRecordID>{}</EventRecordID>", r.id)) {
+                            // an older copy of a record already read (same number and times) adds
+                            // nothing; a different event under a reused number (the log was
+                            // cleared and restarted its numbering) is kept
+                            if live.get(&r.id) != Some(&(r.created, r.written)) {
+                                live.insert(r.id, (r.created, r.written));
                                 out.records.push(r);
-                                p += size;
-                                continue;
                             }
+                            p += size;
+                            continue;
                         }
                     }
                 }

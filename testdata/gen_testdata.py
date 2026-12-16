@@ -544,8 +544,19 @@ def write_damaged(root):
         logon(host, when, "LAB01$", 3, "10.10.1.10", "DC01", f"0x{0x10000 + i:x}", auth="Kerberos", proc="Kerberos", dom=DOM)
     logon(host, at(1, 0, 0), "lab_admin", 10, "198.51.100.99", "KALI", "0x7a110")
     sec = ew.EvtxWriter()
+    live_rid = None
     for when, kind, p in host.rows:
-        sec.add(*evtx_record(sec, when, p)[:4])
+        t, key, tree, vals, rid = evtx_record(sec, when, p)
+        sec.add(t, key, tree, vals)
+        if p["eid"] == 4624 and "lab_admin" in p["strings"]:
+            live_rid = rid
+    # the same account's RDP logon from before the log was cleared: the log restarted its
+    # record numbers, so this older event carries the live logon's record number
+    prev = Host("LAB01")
+    logon(prev, at(0, 20, 0), "lab_admin", 10, "198.51.100.99", "KALI", "0x7a110")
+    when, _, p = [r for r in prev.rows if r[2]["eid"] == 4624][-1]
+    t, key, tree, vals, _ = evtx_record(sec, when, p, rid=live_rid)
+    sec.add_unused(t, key, tree, vals, live_rid)
     # a remote logon from before the log was cleared: only in unused space
     old = Host("LAB01")
     logon(old, at(0, 30, 0), "old_admin", 10, "198.51.100.77", "OLDBOX", "0x5150")
