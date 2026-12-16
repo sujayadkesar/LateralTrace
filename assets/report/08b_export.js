@@ -7,7 +7,7 @@
 const EXP_KEY = "lateraltrace.export";
 const EXP_SECS = [
   ["exec", "Executive summary"], ["scope", "Scope and evidence"], ["method", "Methodology"], ["key", "Key findings and evidence"],
-  ["path", "Attack path and lateral movement"], ["timeline", "Timeline of significant events"], ["hosts", "Hosts"], ["accounts", "Accounts"],
+  ["path", "Attack path and lateral movement"], ["phases", "Activity by phase"], ["timeline", "Timeline of significant events"], ["hosts", "Hosts"], ["accounts", "Accounts"],
   ["ioc", "Indicators of compromise"], ["attack", "MITRE ATT&CK mapping"], ["reco", "Recommendations"], ["limits", "Limitations and analyst notes"],
   ["rules", "Appendix A: detection rules that fired"], ["refs", "Appendix B: evidence references"]
 ];
@@ -33,30 +33,89 @@ function openExport() {
     </div>
     <div class="mscope"><b>Findings in scope</b>
       <label class="chk"><input type="radio" name="ex-scope" value="all"${filt ? "" : " checked"}> All ${num(F.length)} findings</label>
-      <label class="chk"${filt ? "" : ' style="opacity:.5"'}><input type="radio" name="ex-scope" value="flt"${filt ? " checked" : " disabled"}> Only the ${num(FV().length)} that match the current filters${filt ? ` <span class="muted">(${esc(rangeLabel())})</span>` : ""}</label></div>
+      <label class="chk"${filt ? "" : ' style="opacity:.5"'}><input type="radio" name="ex-scope" value="flt"${filt ? " checked" : " disabled"}> Only the ${num(FV().length)} that match the current filters${filt ? ` <span class="muted">(${esc(rangeLabel())})</span>` : ""}</label>
+      <div class="madv"><button class="btn sm" type="button" id="ex-advt">${ico("filter")} Advanced settings</button><span class="small" id="ex-advs"></span></div>
+      <div class="advp" id="ex-adv" hidden>
+        <div class="advt"><label>From <span class="muted">(${esc(TZ.short())})</span><input type="datetime-local" id="ex-from" step="60"></label><label>To <span class="muted">(${esc(TZ.short())})</span><input type="datetime-local" id="ex-to" step="60"></label>
+          <label>Minimum severity<select id="ex-sev">${["All severities", "Low and above", "Medium and above", "High and above", "Critical only"].map((l, i) => `<option value="${i}">${l}</option>`).join("")}</select></label>
+          <div class="advb"><button class="btn sm" type="button" id="ex-cur">Copy the current filters</button><button class="btn sm" type="button" id="ex-rst">Reset</button></div></div>
+        <div class="advls">${[["host", "Hosts"], ["acct", "Accounts"]].map(([k, n]) => `<div class="advl" data-k="${k}"><div class="advh"><b>${n}</b><span class="small muted" data-n></span><span class="sp"></span><a data-all>All</a><a data-none>None</a></div><input type="search" placeholder="Filter ${n.toLowerCase()}…"><div class="advi"></div></div>`).join("")}</div>
+        <div class="small muted">Only findings that match these settings go into the report and the workbook: hosts, accounts, paths, indicators and the timeline follow them.</div>
+      </div></div>
     <div class="msecs"><b>Sections</b><div>${EXP_SECS.map(([k, n]) => `<label class="chk"><input type="checkbox" data-sec="${k}"${off.has(k) ? "" : " checked"}> ${esc(n)}</label>`).join("")}</div></div>
     <label class="mnotes"><span>Analyst notes <span class="muted" style="font-weight:400">(optional; shown in the executive summary)</span></span><textarea id="ex-notes" rows="3" placeholder="Context, scope agreed with the client, conclusions you want to state in your own words…"></textarea></label>
     <div class="mft"><span class="small muted">${ico("clock")} Times in <b>${esc(TZ.label())}</b> (change it with “Show times in”)</span><span class="sp"></span>
-      <button class="btn" data-a="html">${ico("down")} Download HTML</button><button class="btn pri" data-a="open">${ico("print")} Open, print or save as PDF</button></div></div>`;
+      <button class="btn" data-a="xlsx" title="Every finding in scope with its evidence, paths, hosts, accounts, indicators, ATT&amp;CK and raw event fields, one sheet each">${ico("down")} Excel workbook</button><button class="btn" data-a="html">${ico("down")} Download HTML</button><button class="btn pri" data-a="open">${ico("print")} Open, print or save as PDF</button></div></div>`;
   document.body.appendChild(m);
   const close = () => { m.remove(); document.removeEventListener("keydown", esck, true); };
   const esck = e => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
   document.addEventListener("keydown", esck, true);
   m.addEventListener("mousedown", e => { if (e.target === m) close(); });
   $("[data-x]", m).onclick = close;
-  const opts = () => {
+  /* advanced settings: time range, severity, hosts and accounts */
+  const adv = {from: null, to: null, sev: 0, hostEx: new Set(), acctEx: new Set()};
+  const LISTS = {host: HOSTLIST(), acct: ACCTS()};
+  const exOf = k => k === "host" ? adv.hostEx : adv.acctEx;
+  const wallStr = us => us == null ? "" : new Date(TZ.wall(us)).toISOString().slice(0, 16);
+  const fromStr = (s, end) => { if (!s) return null; const w = Date.parse(s + ":00Z"); return isNaN(w) ? null : TZ.fromWall(w) + (end ? 59999999 : 0); };
+  const drawList = k => {
+    const box = $(`.advl[data-k=${k}]`, m), q = $("input", box).value.trim().toLowerCase(), ex = exOf(k);
+    const items = LISTS[k].filter(x => !q || x.label.toLowerCase().includes(q));
+    $(".advi", box).innerHTML = items.slice(0, 400).map(x => `<label class="chk"><input type="checkbox" data-v="${esc(x.v)}"${ex.has(x.v) ? "" : " checked"}><span>${esc(x.label)}</span><span class="muted small">${num(x.n)}</span></label>`).join("") +
+      (items.length > 400 ? `<div class="small muted" style="padding:4px 2px">${num(items.length - 400)} more: type to narrow the list</div>` : "") + (items.length ? "" : `<div class="small muted" style="padding:4px 2px">No match</div>`);
+    $("[data-n]", box).textContent = ex.size ? `${num(LISTS[k].length - ex.size)} of ${num(LISTS[k].length)}` : `all ${num(LISTS[k].length)}`;
+  };
+  const advRead = () => { adv.from = fromStr($("#ex-from", m).value, false); adv.to = fromStr($("#ex-to", m).value, true); adv.sev = +$("#ex-sev", m).value; };
+  const advWrite = () => { $("#ex-from", m).value = wallStr(adv.from); $("#ex-to", m).value = wallStr(adv.to); $("#ex-sev", m).value = String(adv.sev); drawList("host"); drawList("acct"); };
+  const advSum = () => {
+    advRead();
+    const o = opts(true), sc = expScope(o);
+    $("#ex-advs", m).innerHTML = sc.adv ? `<b>${num(sc.L.length)}</b> findings in scope · ${esc(scopeText(o))}` : `<span class="muted">All hosts, accounts, dates and severities</span>`;
+  };
+  $("#ex-advt", m).onclick = () => { const p = $("#ex-adv", m); p.hidden = !p.hidden; if (!p.hidden) advWrite(); };
+  ["#ex-from", "#ex-to", "#ex-sev"].forEach(s => $(s, m).addEventListener("change", advSum));
+  $$("input[name=ex-scope]", m).forEach(x => x.addEventListener("change", advSum));
+  $$(".advl", m).forEach(box => {
+    const k = box.dataset.k, ex = exOf(k);
+    $("input[type=search]", box).addEventListener("input", debounce(() => drawList(k), 150));
+    $(".advi", box).addEventListener("change", e => { const c = e.target.closest("[data-v]"); if (!c) return; if (c.checked) ex.delete(c.dataset.v); else ex.add(c.dataset.v); drawList(k); advSum(); });
+    const vis = () => { const q = $("input[type=search]", box).value.trim().toLowerCase(); return LISTS[k].filter(x => !q || x.label.toLowerCase().includes(q)); };
+    $("[data-all]", box).onclick = () => { vis().forEach(x => ex.delete(x.v)); drawList(k); advSum(); };
+    $("[data-none]", box).onclick = () => { vis().forEach(x => ex.add(x.v)); drawList(k); advSum(); };
+  });
+  $("#ex-cur", m).onclick = () => {
+    adv.from = FS.from; adv.to = FS.to; adv.sev = FS.sev; adv.hostEx = new Set(FS.hostEx); adv.acctEx = new Set(FS.acctEx);
+    const a = $("input[name=ex-scope][value=all]", m); if (a) a.checked = true;
+    advWrite(); advSum();
+    if (FS.q) toast("The search text is not copied: use “Only the findings that match the current filters” to keep it.", 6000);
+  };
+  $("#ex-rst", m).onclick = () => { adv.from = adv.to = null; adv.sev = 0; adv.hostEx.clear(); adv.acctEx.clear(); advWrite(); advSum(); };
+  const opts = quiet => {
     const o = {
       title: $("#ex-title", m).value.trim() || "Lateral movement investigation report", caseRef: $("#ex-case", m).value.trim(),
       author: $("#ex-author", m).value.trim(), org: $("#ex-org", m).value.trim(), cls: $("#ex-cls", m).value, min: +$("#ex-min", m).value,
       filtered: !!$("input[name=ex-scope][value=flt]:checked", m), notes: $("#ex-notes", m).value.trim(),
-      secs: new Set($$("[data-sec]", m).filter(x => x.checked).map(x => x.dataset.sec))
+      secs: new Set($$("[data-sec]", m).filter(x => x.checked).map(x => x.dataset.sec)),
+      adv: {from: adv.from, to: adv.to, sev: adv.sev, hostEx: new Set(adv.hostEx), acctEx: new Set(adv.acctEx)}
     };
+    if (quiet) return o;
     try { localStorage.setItem(EXP_KEY, JSON.stringify({title: o.title, author: o.author, org: o.org, cls: o.cls, min: o.min, off: EXP_SECS.map(s => s[0]).filter(k => !o.secs.has(k))})); } catch (e) { /* ignore */ }
     return o;
   };
   const run = how => {
     const btn = $(`[data-a=${how}]`, m), lbl = btn.innerHTML;
     btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Building…`;
+    advRead();
+    if (how === "xlsx") {
+      const o = opts();
+      setTimeout(() => expXlsx(o, p => { btn.innerHTML = `<span class="spin"></span> Building… ${Math.round(p * 100)}%`; }).then(blob => {
+        const name = `LateralTrace_workbook_${fileSafe(o.caseRef || CASE)}.xlsx`;
+        download(name, blob, blob.type);
+        toast(`Saved ${name} (${fmtKB(blob.size)}) to your downloads folder.`, 6000);
+        close();
+      }).catch(err => { console.error(err); btn.disabled = false; btn.innerHTML = lbl; toast("Could not build the workbook: " + err.message, 8000); }), 30);
+      return;
+    }
     // let the button repaint before the (possibly long) build
     setTimeout(() => {
       let html, o;
@@ -73,24 +132,33 @@ function openExport() {
     }, 30);
   };
   $("[data-a=html]", m).onclick = () => run("html");
+  $("[data-a=xlsx]", m).onclick = () => run("xlsx");
+  advSum();
   $("[data-a=open]", m).onclick = () => run("open");
   setTimeout(() => $("#ex-author", m).focus(), 30);
 }
 const fmtKB = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 
-function expBuild(o) {
-  const L = (o.filtered ? FV() : F).slice().sort((a, b) => (okTs(a.t) ? a.t : 0) - (okTs(b.t) ? b.t : 0) || a.i - b.i);
+/* the findings, paths, hosts and accounts an export covers: all, the current filters, and/or the
+   dialog's advanced settings (time range, minimum severity, hosts, accounts) */
+function expScope(o) {
+  const A = o.adv || {};
+  const adv = A.from != null || A.to != null || A.sev > 0 || !!(A.hostEx && A.hostEx.size) || !!(A.acctEx && A.acctEx.size);
+  const from = A.from != null ? A.from : -Infinity, to = A.to != null ? A.to : Infinity, timed = A.from != null || A.to != null;
+  const ok = f => f.s >= (A.sev || 0) && (!timed || (okTs(f.t) && f.t >= from && f.t <= to)) && !(A.hostEx && A.hostEx.has(f.h || "")) && !(A.acctEx && A.acctEx.has(acctOf(f)));
+  const base = o.filtered ? FV() : F;
+  const L = (adv ? base.filter(ok) : base.slice()).sort((a, b) => (okTs(a.t) ? a.t : 0) - (okTs(b.t) ? b.t : 0) || a.i - b.i);
+  const limited = o.filtered || adv;
   const inL = new Set(L.map(f => f.i));
-  const E = o.filtered ? EDGES.filter(e => (e.f || []).some(i => inL.has(i))) : EDGES.slice();
+  const E = limited ? EDGES.filter(e => (e.f || []).some(i => inL.has(i))) : EDGES.slice();
   const EI = new Set(E.map(e => e.id));
   const lm = E.filter(lmEdge);
   const chains = (D.chains || []).filter(c => c.steps.some(s => EI.has(s.e)));
   const acctIn = new Set(L.map(acctOf).filter(Boolean));
-  const ACC = (D.accounts || []).filter(a => !o.filtered || acctIn.has(a.name));
+  const ACC = (D.accounts || []).filter(a => !limited || acctIn.has(a.name));
   const hostIn = new Set(L.map(f => f.h).filter(Boolean));
   lm.forEach(e => { hostIn.add(nodeLabel(e.s)); hostIn.add(nodeLabel(e.t)); });
-  const HS = HOSTS.filter(h => !o.filtered || hostIn.has(h.name));
-  // statistics in the shape reportStats() returns, so heroLead() and recoList() can be reused
+  const HS = HOSTS.filter(h => (!limited || hostIn.has(h.name)) && !(A.hostEx && A.hostEx.has(h.name)));
   const st = {F: L, lm, reached: new Set(lm.map(e => e.t)), failOnly: E.filter(e => e.ok + e.oth === 0 && e.fail > 0).length,
     accts: ACC.filter(a => a.ok > 0 && (a.meth || []).length), tech: new Set(), tac: new Set(), a: Infinity, b: -Infinity, sc: [0, 0, 0, 0, 0], methods: {}};
   for (const f of L) {
@@ -100,11 +168,44 @@ function expBuild(o) {
   }
   if (st.a === Infinity) for (const f of L) if (okTs(f.t)) { st.a = Math.min(st.a, f.t); st.b = Math.max(st.b, f.t); }
   lm.forEach(e => { const x = st.methods[e.m] = st.methods[e.m] || {n: 0, ev: 0}; x.n++; x.ev += e.ok + e.oth; });
+  return {L, inL, E, EI, lm, chains, ACC, HS, st, limited, adv, A};
+}
+/* what an export is limited to, in words */
+function scopeText(o) {
+  const A = o.adv || {}, p = [];
+  if (o.filtered) {
+    p.push("current filters: " + rangeLabel());
+    if (FS.hostEx.size) p.push(plural(FS.hostEx.size, "host") + " excluded");
+    if (FS.acctEx.size) p.push(plural(FS.acctEx.size, "account") + " excluded");
+    if (FS.sev) p.push(SEVN[FS.sev] + " and above");
+    if (FS.q) p.push("search “" + FS.q + "”");
+  }
+  if (A.from != null || A.to != null) p.push((A.from != null ? fmtTs(A.from, "dthm") : "start") + " → " + (A.to != null ? fmtTs(A.to, "dthm") : "end") + " " + TZ.short());
+  if (A.sev > 0) p.push(SEVN[A.sev] + (A.sev < 4 ? " and above" : " only"));
+  if (A.hostEx && A.hostEx.size) { const n = HOSTLIST().length; p.push(`${num(n - A.hostEx.size)} of ${plural(n, "host")}` + (n - A.hostEx.size <= 4 ? " (" + HOSTLIST().filter(h => !A.hostEx.has(h.v)).map(h => h.label).join(", ") + ")" : "")); }
+  if (A.acctEx && A.acctEx.size) { const n = ACCTS().length; p.push(`${num(n - A.acctEx.size)} of ${plural(n, "account")}` + (n - A.acctEx.size <= 4 ? " (" + ACCTS().filter(a => !A.acctEx.has(a.v)).map(a => a.label).join(", ") + ")" : "")); }
+  return p.join("; ");
+}
+/* investigation phases, as the analyzer's story groups them */
+const PHASES = [
+  ["Remote execution and tool transfer", ["psexec", "service", "wmi", "winrm", "task", "dcom", "remreg", "exec", "transfer", "powershell"], 2],
+  ["Credential access and authentication attacks", ["cred", "kerberos", "ntlm", "auth"], 2],
+  ["Remote access tools, tunnels and VPN", ["rat", "tunnel", "vpn"], 1],
+  ["Account and group changes", ["account"], 2],
+  ["Discovery", ["discovery"], 2],
+  ["Defence evasion and security alerts", ["evasion", "defense"], 2]
+];
+const exitRoute = f => f.d === "out" && (isPublicIp(f.di) || (f.c === "transfer" && f.s >= 3) || f.c === "tunnel");
+
+function expBuild(o) {
+  const {L, inL, E, EI, lm, chains, ACC, HS, st, limited} = expScope(o);
 
   /* helpers */
   const refs = new Set();
   const R = id => { if (!byId.get(id)) return ""; refs.add(id); return `<a class="ref" href="#ev-${id}">#${id}</a>`; };
   const T = (t, mode) => okTs(t) ? esc(fmtTs(t, mode)) : "–";
+  // date over time, for narrow columns
+  const T2 = (t, sec) => okTs(t) ? `<span class="nowrap">${esc(fmtTs(t, "date"))}</span><br><span class="nowrap">${esc(fmtTs(t, sec ? "time" : "hm"))}</span>` : "–";
   const sev = s => `<span class="sev s${s}">${SEVN[s]}</span>`;
   const seg = s => {
     const tk = x => esc(x).replace(/\u0001(-?\d+)\u0001/g, (q, v) => `<span class="ts">${esc(fmtTs(+v, "dthm"))}</span>`).replace(/\n/g, "<br>");
@@ -129,9 +230,40 @@ function expBuild(o) {
   const tzl = esc(TZ.label());
   const headline = lm.length ? `Lateral movement across ${plural(st.reached.size, "host")}${st.a !== Infinity && st.b > st.a ? (st.b - st.a > 60 * 864e8 ? " over " : " in ") + spanText(st.b - st.a) : ""}` : (L.length ? "Remote access review" : "No lateral movement found");
 
+  /* figures, numbered in order of appearance */
+  let figN = 0;
+  const figure = (svg, cap) => svg ? `<figure>${svg}<figcaption><b>Figure ${++figN}.</b> ${cap}</figcaption></figure>` : "";
+  const refsOf = (fs, n) => fs.slice().sort((a, b) => b.s - a.s || (a.t || 0) - (b.t || 0)).slice(0, n || 3).map(f => R(f.i)).join(" ");
+  const fa = D.first && byId.get(D.first.id), faIn = fa && inL.has(fa.i);
+  const mapEntry = faIn ? (lm.find(e => (e.f || []).includes(fa.i)) || {}).s : null;
+
   /* 1 executive summary */
   if (has("exec")) {
-    const paras = (D.story || []).filter(p => p.kind !== "caveats");
+    const gl = [];
+    const row = (k, v, ev) => gl.push(`<tr><th>${k}</th><td>${v || `<span class="muted">None identified</span>`}</td><td>${ev || ""}</td></tr>`);
+    row("Initial access", faIn ? `${esc(D.first.label)}: ${esc(fa.n)} on <b>${esc(fa.h)}</b>${srcOf(fa) ? ` from <b>${esc(srcOf(fa))}</b>` : ""}${acctOf(fa) ? ` as <b>${esc(acctOf(fa))}</b>` : ""}, <span class="ts">${T(fa.t)}</span>` : "", faIn ? R(fa.i) : "");
+    const pub = new Map();
+    for (const f of L) if (f.d === "in" && f.o === "success" && isPublicIp(f.si)) { const x = pub.get(f.si) || {n: 0, hosts: new Set(), fs: []}; x.n += f.cnt || 1; if (f.h) x.hosts.add(f.h); if (x.fs.length < 3 || f.s > x.fs[0].s) x.fs.push(f); pub.set(f.si, x); }
+    const pubL = [...pub].sort((a, b) => b[1].n - a[1].n);
+    row("Access from the internet", pubL.length ? `${plural(pubL.length, "public address", "public addresses")} with successful inbound access: ${pubL.slice(0, 5).map(([ip, x]) => `<span class="mono">${esc(ip)}</span> <span class="muted">(${num(x.n)} on ${esc([...x.hosts].slice(0, 3).join(", "))})</span>`).join("; ")}${pubL.length > 5 ? "; …" : ""}` : "", refsOf(pubL.flatMap(x => x[1].fs)));
+    const brute = L.filter(f => f.r === "COR-BRUTE" && f.s >= 2);
+    row("Password guessing", brute.length ? `${plural(brute.length, "burst")} of failed logons from ${plural(new Set(brute.map(srcOf).filter(Boolean)).size, "source")} against ${plural(new Set(brute.map(f => f.h)).size, "host")}` : "", refsOf(brute));
+    const ms = Object.entries(st.methods).sort((a, b) => b[1].n - a[1].n);
+    row("Lateral movement", lm.length ? `<b>${plural(st.reached.size, "host")}</b> reached over ${plural(lm.length, "path")}${st.a !== Infinity ? `, <span class="ts">${T(st.a, "dthm")}</span> → <span class="ts">${T(st.b, "dthm")}</span>` : ""}. Methods: ${ms.slice(0, 6).map(([m, x]) => `<span class="dot" style="background:${mColor(m)}"></span>${esc(m)} (${num(x.n)})`).join(", ")}${ms.length > 6 ? ", …" : ""}` : "", refsOf(lm.map(e => byId.get((e.f || [])[0])).filter(f => f && inL.has(f.i))));
+    const ch = chains.map(c => c.steps.filter(x => EDGE.get(x.e))).filter(x => x.length).sort((a, b) => b.length - a.length);
+    row("Pivot chains", ch.length ? `${plural(ch.length, "chain")}; the longest: ${[nodeLabel(EDGE.get(ch[0][0].e).s)].concat(ch[0].map(x => nodeLabel(EDGE.get(x.e).t))).map(esc).join(" → ")} (${plural(ch[0].length, "hop")})` : "", ch.length ? ch[0].filter(x => x.f != null).slice(0, 4).map(x => R(x.f)).join(" ") : "");
+    const acc = st.accts.slice().sort((a, b) => b.sev - a.sev || b.hosts.length - a.hosts.length);
+    row("Accounts used remotely", acc.length ? `${plural(acc.length, "account")}: ${acc.slice(0, 5).map(a => `<b>${esc(a.name)}</b> <span class="muted">(${plural(a.hosts.length, "host")}${a.admin ? ", admin logons" : ""}${a.created ? ", created" : ""}${a.priv ? ", privileged group" : ""})</span>`).join("; ")}${acc.length > 5 ? "; …" : ""}` : "", "");
+    for (const [name, cats, min] of PHASES) {
+      const x = L.filter(f => cats.includes(f.c) && f.s >= min);
+      if (!x.length && (name === "Discovery" || name === "Account and group changes")) continue;
+      const by = new Map(); x.forEach(f => by.set(f.n, (by.get(f.n) || 0) + (f.cnt || 1)));
+      row(esc(name), x.length ? `${plural(x.length, "finding")}: ${[...by].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, c]) => `${esc(n)}${c > 1 ? ` <span class="muted">×${num(c)}</span>` : ""}`).join("; ")}${by.size > 3 ? "; …" : ""}` : "", refsOf(x));
+    }
+    const ex = L.filter(f => f.s >= 1 && exitRoute(f));
+    row("Exit routes and outbound access", ex.length ? `${plural(ex.length, "outbound event")} towards public addresses, tunnels or transfer tools, from ${esc([...new Set(ex.map(f => f.h))].slice(0, 4).join(", "))}` : "", refsOf(ex));
+    const lastM = L.filter(f => f.s >= 2 && okTs(f.t)).pop();
+    row("Last significant activity", lastM ? `${esc(lastM.n)} on <b>${esc(lastM.h)}</b>, <span class="ts">${T(lastM.t)}</span>` : "", lastM ? R(lastM.i) : "");
     body += open("exec", "Executive summary") + `<p class="lead"><b>${esc(headline)}.</b> ${strip(heroLead(st))}</p>` +
       `<div class="kpis">${[
         [num(st.reached.size), "hosts reached by lateral movement"], [num(lm.length), "distinct source → target paths"], [num(st.accts.length), "accounts used remotely"],
@@ -139,9 +271,11 @@ function expBuild(o) {
         [st.a !== Infinity ? esc(spanText(Math.max(0, st.b - st.a)) || "0 s") : "–", "activity window (medium+)"], [num(L.length), "findings in scope"]
       ].map(k => `<div><b>${k[0]}</b><span>${k[1]}</span></div>`).join("")}</div>` +
       (o.notes ? `<div class="note"><h3>Analyst notes</h3><p>${esc(o.notes).replace(/\n/g, "<br>")}</p></div>` : "") +
-      (o.filtered ? `<p class="callout">This report is limited to the findings that matched the filters active when it was exported (${esc(rangeLabel())}${FS.hostEx.size ? `; ${plural(FS.hostEx.size, "host")} excluded` : ""}${FS.acctEx.size ? `; ${plural(FS.acctEx.size, "account")} excluded` : ""}${FS.sev ? `; ${SEVN[FS.sev]} and above` : ""}${FS.q ? `; search “${esc(FS.q)}”` : ""}). The narrative below describes the whole analysis.</p>` : "") +
-      `<h2>Narrative</h2>` + (paras.length ? paras.map(p => `<h3>${esc(p.head)}</h3><p>${p.segs.map(seg).join("")}</p>`).join("") : `<p>No narrative could be generated.</p>`) +
-      `<h2>Findings by severity</h2>` + tbl(["Severity", "Findings", "Share"], [4, 3, 2, 1, 0].map(s => tr([sev(s), num(st.sc[s]), L.length ? (100 * st.sc[s] / L.length).toFixed(1) + " %" : "–"])), "narrow") + `</section>`;
+      (limited ? `<p class="callout">This report is limited to the findings that match: ${esc(scopeText(o))}. Paths, hosts, accounts and indicators follow the same scope.</p>` : "") +
+      `<h2>Incident at a glance</h2><table class="glance"><thead><tr><th>Aspect</th><th>What the evidence shows</th><th>Evidence</th></tr></thead><tbody>${gl.join("")}</tbody></table>` +
+      (lm.length ? `<h2>Propagation map</h2>` + figure(figMap(lm, {entry: mapEntry}), "Hosts reached by lateral movement, left to right in the order they were reached. Line colour: access method; width: number of successful logons; dashed: seen on one side only (inferred)." + (mapEntry ? " The orange outline marks the first access." : "")) : "") +
+      `<h2>Activity over time</h2>` + (figure(figActivity(L), `Findings of medium severity or higher over time, by severity (${tzl}).`) || `<p class="muted">Too few timestamped findings to chart.</p>`) +
+      `<h2>Findings by severity</h2>` + figSevBar(st.sc) + tbl(["Severity", "Findings", "Share"], [4, 3, 2, 1, 0].map(s => tr([sev(s), num(st.sc[s]), L.length ? (100 * st.sc[s] / L.length).toFixed(1) + " %" : "–"])), "narrow") + `</section>`;
   }
 
   /* 2 scope and evidence */
@@ -152,7 +286,9 @@ function expBuild(o) {
         FILES.map((fi, i) => tr([`E${i + 1}`, `<b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="path">${esc(fi.path)}</div>`, esc(fi.format), esc(fi.host) + (fi.host_source ? `<div class="muted small">${esc(fi.host_source)}</div>` : ""), num(fi.rows), fmtKB(fi.size || 0), T(fi.min, "dthm"), T(fi.max, "dthm"), fi.errors ? `<span class="bad">${num(fi.errors)}</span>` : "0"])), "small") +
       ((D.net || []).length ? `<h2>Host network configuration</h2><p>Read from each host's own registry (Tcpip\\Parameters\\Interfaces). Events from a host's own address are local activity; connections from a default gateway may hide the real source behind NAT.</p>` +
         tbl(["Address", "Host", "Role"], D.net.map(n => tr([`<span class="mono">${esc(n.ip)}</span>`, esc(n.host), n.kind === "gateway" ? "default gateway" : "own address"])), "narrow") : "") +
-      `<h2>Time reference</h2><p>All times in this report are shown in <b>${tzl}</b>. ${srcKinds().pl ? "plaso stores every timestamp in UTC" + (srcKinds().nat ? ", and event logs" : "") : "Event logs"}${srcKinds().nat ? " record each event\u2019s time as a Windows FILETIME in UTC" : ""}; LateralTrace converts it for display only, so the evidence values are unchanged. Appendix B gives, for every finding cited, its ${srcWhere()}.</p></section>`;
+      `<h2>Time reference</h2><p>All times in this report are shown in <b>${tzl}</b>. ${srcKinds().pl ? "plaso stores every timestamp in UTC" + (srcKinds().nat ? ", and event logs" : "") : "Event logs"}${srcKinds().nat ? " record each event\u2019s time as a Windows FILETIME in UTC" : ""}; LateralTrace converts it for display only, so the evidence values are unchanged. Appendix B gives, for every finding cited, its ${srcWhere()}.</p>` +
+      ((D.tz || []).length ? `<p>The hosts' own time zone settings, read from their registry, are listed below. Windows records event times in UTC whatever this setting is, so events from hosts in different zones are compared on one time line.</p>` +
+        tbl(["Host", "Windows time zone", "Standard offset", "Read from"], D.tz.map(z => tr([`<b>${esc(z[0])}</b>`, esc(z[1]), `<span class="mono">${esc(z[2])}</span>`, esc(z[3])])), "narrow") : "") + `</section>`;
   }
 
   /* 3 methodology */
@@ -187,7 +323,7 @@ function expBuild(o) {
           ["Rule", `<span class="mono">${esc(f.r)}</span> – ${esc((RULE[f.r] || {}).title || "")}`], ["Evidence", loc(f) + (f.ev ? ` <span class="muted">(${esc(fname(f.ev.f))})</span>` : "") + (f.ev && f.ev.ls ? `<div class="mono small">${esc(f.ev.ls)}</div>` : "") + (f.ev && f.ev.tsd ? `<div class="muted small">${esc(f.ev.tsd)}${f.ev.par ? " · parser " + esc(f.ev.par) : ""}</div>` : "")]];
         // the most telling original fields only (the interactive report keeps all of them)
         const RAWK = ["message", "desc", "short", "strings", "key_path", "values", "filename", "display_name", "body", "command", "source_long", "timestamp_desc"];
-        const raw0 = (f.ev && f.ev.raw || []).filter(r => r[1] && r[1] !== "-");
+        const raw0 = rawOf(f).filter(r => r[1] && r[1] !== "-");
         const pick = raw0.filter(r => RAWK.includes(String(r[0]).toLowerCase()));
         const raw = (pick.length ? pick : raw0).slice(0, 5);
         return `<div class="fcard"><div class="fh">${sev(f.s)}<b>${R(f.i)} ${esc(f.n)}</b></div><dl>${kv.filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${x[1]}</dd>`).join("")}</dl>` +
@@ -209,10 +345,33 @@ function expBuild(o) {
         for (const s of st0) { const e = EDGE.get(s.e), u = (e.users || [])[0]; h += `<span class="hop"><i style="background:${mColor(e.m)};color:${mColor(e.m)}"></i><b>${esc(e.m)}</b><small>${T(s.t, "dthm")}${u ? "<br>" + esc(u[0]) : ""}</small>${s.f != null ? R(s.f) : ""}</span>${node(e.t)}`; }
         return h + `</div></div>`;
       }).join("") : "") +
+      (has("exec") && lm.length ? `<p class="small muted">The propagation map is in the executive summary (Figure 1).</p>` : lm.length ? `<h2>Propagation map</h2>` + figure(figMap(lm, {entry: mapEntry}), "Hosts reached by lateral movement, left to right in the order they were reached. Line colour: access method; width: number of successful logons; dashed: inferred.") : "") +
+      `<h2>Host activity over time</h2>` + (figure(figLanes(L, lm), `Findings of medium severity or higher per host over time (bar colour: highest severity in that interval); triangles mark when lateral movement reached the host (colour: method). ${tzl}.`) || `<p class="muted">No findings of medium severity or higher with a host and time.</p>`) +
       `<h2>Source → target paths</h2><p>${plural(lm.length, "path")} carried successful remote access${st.failOnly ? `; another ${plural(st.failOnly, "path")} had failed attempts only` : ""}. Paths marked <i>inferred</i> are seen on one side only.</p>` +
       tbl(["Source", "Target", "Method", "OK", "Failed", "Accounts", "First", "Last", "Ref"], lm.slice().sort((a, b) => a.first - b.first).slice(0, 300).map(e => tr([esc(nodeLabel(e.s)), esc(nodeLabel(e.t)), `<span class="dot" style="background:${mColor(e.m)}"></span>${esc(e.m)}${e.inf ? " <i class='muted'>inferred</i>" : ""}`,
         num(e.ok + e.oth), e.fail ? num(e.fail) : "", top(e.users, 3), `<span class="nowrap">${T(e.first, "dthm")}</span>`, `<span class="nowrap">${T(e.last, "dthm")}</span>`, (e.f || []).length ? R(e.f[0]) : ""])), "small") +
       (lm.length > 300 ? `<p class="muted small">The first 300 of ${num(lm.length)} paths are listed.</p>` : "") + `</section>`;
+  }
+
+  /* activity by phase: distinct findings per phase, with where and when */
+  if (has("phases")) {
+    const blocks = [];
+    const group = (fs, cap) => {
+      const by = new Map();
+      for (const f of fs) { const x = by.get(f.n) || {n: f.n, c: 0, s: 0, hosts: new Set(), accts: new Set(), a: Infinity, b: -Infinity, fs: []}; x.c += f.cnt || 1; x.s = Math.max(x.s, f.s); if (f.h) x.hosts.add(f.h); const ac = acctOf(f); if (ac) x.accts.add(ac); if (okTs(f.t)) { x.a = Math.min(x.a, f.t); x.b = Math.max(x.b, okTs(f.t2) ? f.t2 : f.t); } x.fs.push(f); by.set(f.n, x); }
+      const rows = [...by.values()].sort((a, b) => b.s - a.s || a.a - b.a);
+      return tbl(["Finding", "Severity", "Count", "Hosts", "Accounts", "First", "Last", "Evidence"], rows.slice(0, cap).map(x => tr([esc(x.n), sev(x.s), num(x.c), esc([...x.hosts].slice(0, 4).join(", ") + (x.hosts.size > 4 ? ` +${x.hosts.size - 4}` : "")),
+        esc([...x.accts].slice(0, 3).join(", ") + (x.accts.size > 3 ? ` +${x.accts.size - 3}` : "")), T2(x.a), T2(x.b), refsOf(x.fs)])), "small phase") +
+        (rows.length > cap ? `<p class="muted small">The ${cap} most significant of ${num(rows.length)} kinds of finding are listed.</p>` : "");
+    };
+    for (const [name, cats, min] of PHASES) {
+      const x = L.filter(f => cats.includes(f.c) && f.s >= min);
+      if (x.length) blocks.push(`<h2>${esc(name)}</h2>` + group(x, 40));
+    }
+    const ex = L.filter(f => f.s >= 1 && exitRoute(f));
+    if (ex.length) blocks.push(`<h2>Exit routes and outbound access</h2>` + group(ex, 40));
+    body += open("phases", "Activity by phase") + `<p>Findings grouped by what they show, each kind of finding once with how often, where and when it was seen. ${PHASES.map(p => p[2]).includes(1) ? "Remote access tools are listed from low severity; the other phases from medium severity." : ""}</p>` +
+      (blocks.length ? blocks.join("") : `<p class="muted">No findings of medium severity or higher in these phases.</p>`) + `</section>`;
   }
 
   /* 6 timeline */
@@ -224,7 +383,7 @@ function expBuild(o) {
       const d = fmtTs(f.t, "long");
       if (d !== day) { day = d; rows.push(`<tr class="day"><td colspan="7">${esc(d)}</td></tr>`); }
       // the timeline cites its evidence directly, so Appendix B stays an index of the findings cited elsewhere
-      rows.push(tr([`<span class="nowrap mono">${T(f.t, "time")}</span>`, sev(f.s), esc(f.h), esc(f.n) + (f.cnt > 1 ? ` <span class="muted">×${num(f.cnt)}</span>` : ""), esc(srcOf(f)), esc(acctOf(f)), `<span class="mono small nowrap">#${f.i}<br>${loc(f)}</span>`]));
+      rows.push(tr([`<span class="nowrap mono">${T(f.t, "time")}</span>`, sev(f.s), esc(f.h), esc(f.n) + (f.cnt > 1 ? ` <span class="muted">×${num(f.cnt)}</span>` : ""), esc(srcOf(f)), esc(acctOf(f)), `<span class="mono small">#${f.i}<br><span class="loc">${loc(f)}</span></span>`]));
     }
     body += open("timeline", "Timeline of significant events") + `<p>${plural(TL.length, "finding")} of ${SEVN[o.min]} severity or higher, in ${tzl}.${TL.length > CAP ? ` The first ${num(CAP)} are listed; the interactive report has all of them.` : ""}</p>` +
       tbl(["Time", "Severity", "Host", "Event", "Source", "Account", "Finding / evidence"], rows, "small tl") + `</section>`;
@@ -314,14 +473,14 @@ function expBuild(o) {
   if (has("rules")) {
     const rc = new Map(); L.forEach(f => rc.set(f.r, (rc.get(f.r) || 0) + 1));
     body += open("rules", "Appendix A: detection rules that fired", true) +
-      tbl(["Rule", "Title", "Logic", "Findings"], [...rc].sort((a, b) => a[0].localeCompare(b[0])).map(([r, n]) => { const x = RULE[r] || {}; return tr([`<span class="mono">${esc(r)}</span>`, esc(x.title || ""), `<span class="small">${esc(x.logic || "")}</span>`, num(n)]); }), "small") + `</section>`;
+      tbl(["Rule", "Title", "Logic", "Findings"], [...rc].sort((a, b) => a[0].localeCompare(b[0])).map(([r, n]) => { const x = RULE[r] || {}; return tr([`<span class="mono">${esc(r)}</span>`, esc(x.title || ""), `<span class="small">${esc(x.logic || "")}</span>`, num(n)]); }), "small rules") + `</section>`;
   }
 
   /* appendix B (last, so it lists every reference made above) */
   if (has("refs") && refs.size) {
     const ids = [...refs].sort((a, b) => a - b);
     body += open("refs", "Appendix B: evidence references", true) + `<p>Where each finding cited in this report comes from: the evidence item (E1, E2 … as listed in “Scope and evidence”), the row or line in it, and the original log source. Timeline entries give their evidence in place.</p>` +
-      tbl(["Ref", "Time", "Finding", "Evidence", "Log source / artefact"], ids.map(i => { const f = byId.get(i); return `<tr id="ev-${i}">${[`<b>#${i}</b>`, `<span class="nowrap">${T(f.t)}</span>`, esc(f.n), `<span class="nowrap">${loc(f)}</span>`, `<span class="mono small">${esc(((f.ev && (f.ev.ls || f.ev.art)) || "").replace(/ \| /g, " · "))}</span>`].map(c => `<td>${c}</td>`).join("")}</tr>`; }), "small refs") + `</section>`;
+      tbl(["Ref", "Time", "Finding", "Evidence", "Log source / artefact"], ids.map(i => { const f = byId.get(i); return `<tr id="ev-${i}">${[`<b>#${i}</b>`, T2(f.t, true), esc(f.n), `<span class="loc">${loc(f)}</span>`, `<span class="mono small">${esc(((f.ev && (f.ev.ls || f.ev.art)) || "").replace(/ \| /g, " · "))}</span>`].map(c => `<td>${c}</td>`).join("")}</tr>`; }), "small refs") + `</section>`;
   }
 
   /* sign-off */
@@ -334,7 +493,7 @@ function expBuild(o) {
   const cover = `<div class="cover"><div class="cls">${esc(o.cls)}</div><div class="brand">${logo}<div><b>LateralTrace</b><span>Lateral movement analysis</span></div></div>
     <div class="ctitle"><div class="kick">Digital forensics &amp; incident response</div><h1>${esc(o.title)}</h1><p>${esc(headline)}</p></div>
     <table class="cmeta"><tr><th>Case / reference</th><td>${esc(o.caseRef || "–")}</td></tr><tr><th>Report reference</th><td class="mono">${esc(ref)}</td></tr><tr><th>Prepared by</th><td>${esc(o.author || "–")}</td></tr>${o.org ? `<tr><th>Organisation</th><td>${esc(o.org)}</td></tr>` : ""}
-      <tr><th>Report date</th><td>${T(gen, "dmy")}</td></tr><tr><th>Evidence period</th><td>${T(META.min, "dmy")} – ${T(META.max, "dmy")}</td></tr><tr><th>Time zone</th><td>${tzl}</td></tr><tr><th>Classification</th><td><b>${esc(o.cls)}</b></td></tr></table>
+      <tr><th>Report date</th><td>${T(gen, "dmy")}</td></tr><tr><th>Evidence period</th><td>${T(META.min, "dmy")} – ${T(META.max, "dmy")}</td></tr><tr><th>Time zone</th><td>${tzl}</td></tr>${limited ? `<tr><th>Scope</th><td>${esc(scopeText(o))}</td></tr>` : ""}<tr><th>Classification</th><td><b>${esc(o.cls)}</b></td></tr></table>
     <div class="cfoot">Generated with ${esc(META.tool || "LateralTrace")} ${esc(META.version || "")} from ${esc(srcNoun())}. Distribution is limited to the recipients named by the case owner.</div></div>`;
   const control = `<section class="ctl"><h1>Document control</h1><table class="narrow"><tr><th>Version</th><th>Date</th><th>Author</th><th>Change</th></tr><tr><td>1.0</td><td>${T(gen, "dmy")}</td><td>${esc(o.author || "–")}</td><td>Initial report</td></tr></table>
     <h2>Contents</h2><ol class="toc">${toc.map(t => `<li${t[1] ? "" : ' class="app"'}><a href="#s-${t[0]}">${t[1] ? `<span>${t[1]}</span>` : ""}${esc(t[2])}</a></li>`).join("")}</ol></section>`;
@@ -346,6 +505,74 @@ function expBuild(o) {
 }
 const isPublicIp = ip => /^\d+\.\d+\.\d+\.\d+$/.test(ip) && !/^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|22[4-9]\.|2[3-5]\d\.)/.test(ip);
 
+/* Excel workbook: the export scope as sheets (every finding in scope, with its evidence) */
+async function expXlsx(o, progress) {
+  const {L, E, lm, chains, ACC, HS, st, limited} = expScope(o);
+  const z = TZ.short(), tsx = t => okTs(t) ? fmtTs(t, "full").replace(/ \S+$/, "") : "", utc = t => okTs(t) ? new Date(Math.floor(t / 1000)).toISOString().replace("T", " ").replace("Z", "") : "";
+  const S = s => ({v: SEVN[s], s: 3 + s});
+  const fpath = i => (FILES[i] || {}).path || "";
+  const evLoc = ev => { const fi = FILES[ev.f] || {}; return fi.logs ? [evLog(fi, ev.line) || "", ev.row || "", ""] : ["", ev.row || "", ev.line || ""]; };
+  const sum = [
+    [{v: o.title, s: 9}, ""], ["", ""],
+    ["Case / reference", o.caseRef || CASE || ""], ["Prepared by", o.author || ""], ["Organisation", o.org || ""], ["Classification", o.cls || ""],
+    ["Generated", fmtTs(Date.now() * 1000, "full")], ["Times in", TZ.label()], ["Scope", limited ? scopeText(o) : "All findings"],
+    ["Evidence period", `${fmtTs(META.min, "dthm")} – ${fmtTs(META.max, "dthm")} ${z}`], ["Events analysed", META.rows || 0], ["Evidence items", FILES.length],
+    ["Findings in scope", L.length], ["Critical", st.sc[4]], ["High", st.sc[3]], ["Medium", st.sc[2]], ["Low", st.sc[1]], ["Informational", st.sc[0]],
+    ["Hosts reached by lateral movement", st.reached.size], ["Source → target paths", lm.length], ["Accounts used remotely", st.accts.length], ["ATT&CK techniques", st.tech.size],
+    ["Tool", `${META.tool || "LateralTrace"} ${META.version || ""}`], ["Command line", META.command || ""], ["", ""],
+    [{v: "Sheets", s: 8}, ""], ["Findings", "Every finding in scope with its evidence location (file, log, record or row)"], ["Raw event fields", "The original event fields of each finding of the timeline severity or higher, one field per row"],
+    ["Paths", "Source → target access paths"], ["Chains", "Time-ordered pivot chains, hop by hop"], ["Hosts", "Hosts in scope"], ["Accounts", "Accounts in scope"], ["Addresses", "IP addresses in findings of medium severity or higher"],
+    ["ATT&CK", "Techniques and where they were seen"], ["Evidence", "Evidence items (E1, E2 …)"], ["Rules", "Detection rules that fired"]
+  ];
+  function* findings() {
+    for (const f of L) {
+      const ev = f.ev || {}, [lg, rec, line] = evLoc(ev);
+      yield [f.i, tsx(f.t), utc(f.t), okTs(f.t2) ? tsx(f.t2) : "", S(f.s), CAT[f.c] || f.c || "", f.r || "", f.n || "", f.h || "", DIRN[f.d] || f.d || "", f.si || "", f.sh || "", f.di || "", f.dh || "",
+        acctOf(f) || userOf(f), f.ty || "", f.lid || "", f.me || "", f.o || "", f.st || "", f.au || "", f.p && f.p !== "-" ? f.p : "", f.cl || "", f.tg || "", tsTok(f.x || ""),
+        (f.why || []).map(tsTok).join("; "), (f.m || []).join(", "), (f.tags || []).join(", "), f.cnt || 1, f.inf ? "yes" : "", ev.f != null ? "E" + (ev.f + 1) : "", fpath(ev.f), lg, rec, line, ev.ls || "", ev.art || "", ev.par || "", ev.tsd || ""];
+    }
+  }
+  function* raws() {
+    for (const f of L) {
+      if (f.s < o.min) continue;
+      for (const [k, v] of rawOf(f)) if (v !== "" && v !== "-") yield [f.i, tsx(f.t), f.n, k, v];
+    }
+  }
+  const own = new Map((D.net || []).map(n => [n.ip, n])), resN = new Map((D.res || []).map(r => [r.ip, r.names.map(x => x[0])]));
+  const ips = new Map(), RE_IP = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
+  const addIp = (ip, f) => { if (!ip || ip === "-" || /^(127\.|0\.0\.0\.0)/.test(ip)) return; const x = ips.get(ip) || {ip, n: 0, a: Infinity, b: -Infinity, hosts: new Set(), s: 0, ref: f.i}; x.n++; if (okTs(f.t)) { x.a = Math.min(x.a, f.t); x.b = Math.max(x.b, f.t); } if (f.h) x.hosts.add(f.h); if (f.s > x.s) { x.s = f.s; x.ref = f.i; } ips.set(ip, x); };
+  for (const f of L) { if (f.s < 2) continue; addIp(f.si, f); if (f.d === "out") addIp(f.di, f); for (const m of (f.cl || "").match(RE_IP) || []) addIp(m, f); }
+  const tq = new Map();
+  for (const f of L) if (f.s >= 1) for (const t of f.m || []) { const x = tq.get(t) || {t, n: 0, hosts: new Set(), a: Infinity, ref: f.i, s: 0}; x.n++; if (f.h) x.hosts.add(f.h); if (okTs(f.t)) x.a = Math.min(x.a, f.t); if (f.s > x.s) { x.s = f.s; x.ref = f.i; } tq.set(t, x); }
+  const rc = new Map(); L.forEach(f => rc.set(f.r, (rc.get(f.r) || 0) + 1));
+  const top = (a, n) => (a || []).slice(0, n).map(x => x[1] > 1 ? `${x[0]} (${x[1]})` : x[0]).join(", ");
+  const T = `Time (${z})`;
+  const sheets = [
+    {name: "Summary", cols: [[o.title, 34], ["", 100]], rows: sum.slice(1), head: false, headStyle: 9, freeze: false, filter: false, grid: false},
+    {name: "Findings", cols: [["Ref", 8], [T, 22], ["Time (UTC)", 22], ["Last time", 20], ["Severity", 11], ["Category", 18], ["Rule", 16], ["Finding", 44], ["Host", 18], ["Direction", 11], ["Source IP", 15], ["Source host", 18], ["Destination IP", 15], ["Destination host", 18],
+      ["Account", 24], ["Logon type", 8], ["Logon ID", 12], ["Method", 14], ["Outcome", 10], ["Status", 14], ["Authentication", 14], ["Process", 36], ["Command line", 50], ["Target", 24], ["Detail", 40],
+      ["Why it matters", 40], ["ATT&CK", 14], ["Tags", 14], ["Count", 7], ["Inferred", 8], ["Evidence item", 9], ["Evidence file", 50], ["Event log", 30], ["Record / row", 12], ["Line", 9], ["Log source", 40], ["Artifact", 24], ["Parser", 16], ["Timestamp meaning", 22]], rows: findings()},
+    {name: "Raw event fields", cols: [["Ref", 8], [T, 22], ["Finding", 40], ["Field", 22], ["Value", 100]], rows: raws()},
+    {name: "Paths", cols: [["Source", 22], ["Target", 22], ["Method", 16], ["Successful", 10], ["Failed", 9], ["Other", 8], ["Accounts", 40], [`First (${z})`, 18], [`Last (${z})`, 18], ["Highest severity", 12], ["Inferred", 9], ["Lateral movement", 10], ["Example ref", 10]],
+      rows: E.slice().sort((a, b) => a.first - b.first).map(e => [nodeLabel(e.s), nodeLabel(e.t), e.m, e.ok + e.oth, e.fail, e.oth, top(e.users, 8), tsx(e.first), tsx(e.last), S(e.sev || 0), e.inf ? "yes" : "", lmEdge(e) ? "yes" : "", (e.f || [])[0] || ""])},
+    {name: "Chains", cols: [["Chain", 7], ["Hop", 6], ["From", 22], ["To", 22], ["Method", 16], [T, 22], ["Account", 26], ["Ref", 9]],
+      rows: chains.flatMap((c, k) => c.steps.filter(x => EDGE.get(x.e)).map((x, h) => { const e = EDGE.get(x.e); return [k + 1, h + 1, nodeLabel(e.s), nodeLabel(e.t), e.m, tsx(x.t), ((e.users || [])[0] || [""])[0], x.f != null ? x.f : ""]; }))},
+    {name: "Hosts", cols: [["Host", 24], ["Roles", 30], ["Also known as", 30], [`First seen (${z})`, 18], [`Last seen (${z})`, 18], ["Inbound from", 40], ["Outbound to", 40], ["Critical", 8], ["High", 8], ["Medium", 8], ["Low", 8], ["Info", 8]],
+      rows: HS.map(h => [h.name, (h.roles || []).join("; "), (h.aliases || []).join(", "), tsx(h.first), tsx(h.last), top(h.ins, 10), top(h.outs, 10), h.sev[4], h.sev[3], h.sev[2], h.sev[1], h.sev[0]])},
+    {name: "Accounts", cols: [["Account", 30], ["Admin logons", 10], ["Created", 9], ["Privileged group", 12], ["Successful", 10], ["Failed", 9], ["Hosts", 40], ["Sources", 40], ["Methods", 30], ["Highest severity", 12]],
+      rows: ACC.map(a => [a.name, a.admin ? "yes" : "", a.created ? "yes" : "", a.priv ? "yes" : "", a.ok, a.fail, top(a.hosts, 12), top(a.srcs, 8), top(a.meth, 6), S(a.sev || 0)])},
+    {name: "Addresses", cols: [["Address", 16], ["Type", 26], ["Known as", 30], ["Findings", 9], ["Hosts", 34], [`First (${z})`, 18], [`Last (${z})`, 18], ["Highest severity", 12], ["Example ref", 10]],
+      rows: [...ips.values()].sort((a, b) => b.s - a.s || b.n - a.n).map(x => [x.ip, own.has(x.ip) ? (own.get(x.ip).kind === "gateway" ? "gateway of " : "own address of ") + own.get(x.ip).host : isPublicIp(x.ip) ? "public" : "internal",
+        (resN.get(x.ip) || []).slice(0, 4).join(", "), x.n, [...x.hosts].slice(0, 6).join(", "), tsx(x.a), tsx(x.b), S(x.s), x.ref])},
+    {name: "ATT&CK", cols: [["Tactic", 26], ["Technique", 12], ["Name", 40], ["Findings", 9], ["Hosts", 40], [`First seen (${z})`, 18], ["Example ref", 10]],
+      rows: [...tq.values()].sort((a, b) => a.t.localeCompare(b.t)).map(x => [((D.mitre[x.t] || ["", ""])[1]) || "Other", x.t, (D.mitre[x.t] || [x.t])[0], x.n, [...x.hosts].slice(0, 8).join(", "), tsx(x.a), x.ref])},
+    {name: "Evidence", cols: [["Item", 7], ["File", 34], ["Path", 70], ["Format", 30], ["Host", 18], ["Events", 11], ["Bytes", 13], [`First event (${z})`, 18], [`Last event (${z})`, 18], ["Parse errors", 10]],
+      rows: FILES.map((fi, i) => ["E" + (i + 1), fi.path.split(/[\\/]/).pop(), fi.path, fi.format, fi.host, fi.rows || 0, fi.size || 0, tsx(fi.min), tsx(fi.max), fi.errors || 0])},
+    {name: "Rules", cols: [["Rule", 18], ["Title", 40], ["Logic", 100], ["Findings", 9]],
+      rows: [...rc].sort((a, b) => a[0].localeCompare(b[0])).map(([r, n]) => { const x = RULE[r] || {}; return [r, x.title || "", {v: x.logic || "", s: 2}, n]; })}
+  ];
+  return xlsxBuild(sheets, progress);
+}
 const EXP_CSS = `
 @page { size: A4; margin: 18mm 15mm 18mm 15mm;
   @top-center { content: "__CLS__"; font: 600 8pt "Segoe UI", Arial, sans-serif; color: #b91c1c; letter-spacing: .08em; text-transform: uppercase; }
@@ -375,7 +602,18 @@ table { width: 100%; border-collapse: collapse; margin: 6px 0 10px; font-size: 9
 table.small { font-size: 8pt; } table.narrow { width: auto; min-width: 50%; }
 table.refs td:nth-child(5) { width: 38%; }
 th { text-align: left; background: #f1f5f9; color: #334155; font-weight: 700; padding: 4px 6px; border-bottom: 1.5px solid #cbd5e1; vertical-align: bottom; }
-td { padding: 3.5px 6px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+td { padding: 3.5px 6px; border-bottom: 1px solid #e2e8f0; vertical-align: top; overflow-wrap: anywhere; }
+th { overflow-wrap: anywhere; } td .nowrap, td .ts, td .sev, td .ref { overflow-wrap: normal; }
+.loc { font-family: Consolas, "Cascadia Mono", monospace; font-size: 8pt; overflow-wrap: anywhere; }
+table.refs, table.rules, table.glance, table.phase { table-layout: fixed; }
+table.refs th:nth-child(1) { width: 8%; } table.refs th:nth-child(2) { width: 13%; } table.refs th:nth-child(3) { width: 31%; } table.refs th:nth-child(4) { width: 21%; } table.refs th:nth-child(5) { width: 27%; }
+table.rules th:nth-child(1) { width: 17%; } table.rules th:nth-child(2) { width: 25%; } table.rules th:nth-child(3) { width: 48%; } table.rules th:nth-child(4) { width: 10%; }
+table.glance th:nth-child(1) { width: 22%; } table.glance th:nth-child(3) { width: 17%; } table.glance tbody th { background: #f8fafc; color: #312e81; font-weight: 700; vertical-align: top; border-bottom: 1px solid #e2e8f0; }
+table.phase th:nth-child(1) { width: 26%; } table.phase th:nth-child(2) { width: 10%; } table.phase th:nth-child(3) { width: 6%; } table.phase th:nth-child(4) { width: 13%; } table.phase th:nth-child(5) { width: 15%; } table.phase th:nth-child(6), table.phase th:nth-child(7) { width: 10%; } table.phase th:nth-child(8) { width: 10%; }
+figure { margin: 8px 0 14px; break-inside: avoid; } figure svg.fig { display: block; width: 100%; height: auto; }
+figcaption { font-size: 8pt; color: #64748b; margin-top: 4px; }
+.legend { display: flex; flex-wrap: wrap; gap: 3px 14px; font-size: 8pt; color: #334155; margin-top: 4px; } .legend i { display: inline-block; width: 16px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+svg.fig + table.narrow { margin-top: 4px; }
 thead { display: table-header-group; } tr { break-inside: avoid; }
 tr.day td { background: #eef2ff; color: #312e81; font-weight: 700; padding-top: 6px; }
 .sev { display: inline-block; border-radius: 4px; padding: 0 6px; font-size: 7.5pt; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: #fff; white-space: nowrap; }
@@ -391,7 +629,7 @@ ol.steps li, ul.lim li, ol.reco li { margin-bottom: 5px; }
 .fcard { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin: 10px 0; break-inside: avoid; }
 .fcard .fh { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; }
 .fcard dl { display: grid; grid-template-columns: 110px 1fr; gap: 1px 10px; margin: 4px 0; font-size: 8.5pt; }
-.fcard dt { color: #64748b; } .fcard dd { margin: 0; }
+.fcard dt { color: #64748b; } .fcard dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .why { font-size: 8.5pt; background: #f8fafc; padding: 4px 8px; border-radius: 6px; margin: 4px 0; }
 details summary { font-size: 8pt; color: #64748b; cursor: pointer; margin-top: 4px; }
 table.raw { font-size: 7.5pt; } table.raw th { width: 130px; background: #f8fafc; font-family: Consolas, monospace; font-weight: 600; border-bottom: 1px solid #e2e8f0; }

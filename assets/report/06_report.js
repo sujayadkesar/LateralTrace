@@ -256,7 +256,7 @@ function stepHtml(s, total) {
   for (const m of (f && f.m) || []) badges.push(`<span class="badge" data-tl='${esc(JSON.stringify({mitre: m}))}' style="cursor:pointer">${esc(m)} · ${esc((D.mitre[m] || [""])[0])}</span>`);
   let ev = "";
   if (f && f.ev) {
-    const fi = FILES[f.ev.f] || {}, raw = (f.ev.raw || []).filter(kv => kv[1] !== "" && kv[1] !== "-").slice(0, 16);
+    const fi = FILES[f.ev.f] || {}, raw = rawOf(f).filter(kv => kv[1] !== "" && kv[1] !== "-").slice(0, 16);
     ev = `<details><summary><span class="chev">›</span>Evidence<span class="r">${esc(evRef(f))}</span></summary>
       <div class="evb">${raw.map(kv => esc(kv[0]) + ": " + esc(String(kv[1]).slice(0, 400))).join("\n") || esc(f.x || f.n)}</div>
       <div class="evm"><a data-ref="${f.i}">Open the full evidence →</a>${e ? `<a data-edge-tl="${e.id}">All ${num((e.f || []).length)} events on this path in the timeline →</a>` : ""}${f.ev.par ? `<span class="muted">parser ${esc(f.ev.par)}</span>` : ""}</div></details>`;

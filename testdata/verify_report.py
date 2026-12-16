@@ -154,6 +154,29 @@ def check_zones(a, scen, D, check):
               f"{len(key(L))} vs {len(key(base))}; first diff {next((x for x in zip(key(L), key(base)) if x[0] != x[1]), None)}; {w[:200]}")
 
 
+def unpack_report(html):
+    """The data packed in an HTML report: (core, findings without raw, raw fields per finding)."""
+    import base64
+    import zlib
+    blk = dict(re.findall(r'<script type="application/x-lt" id="(lt[cfr]\d*)">([A-Za-z0-9+/=]*)</script>', html))
+    man = json.loads(re.search(r'<script type="application/json" id="lt-man">(.*?)</script>', html).group(1))
+    txt = lambda k, n: (lambda b: b.decode("utf-8") if len(b) == n else None)(zlib.decompress(base64.b64decode(blk[k]), -15))
+    core = json.loads(txt("ltc", man["c"]))
+    fs = []
+    for k, (n, cnt) in enumerate(man["f"]):
+        fs += json.loads(txt("ltf%d" % k, n))
+    raws = []
+    for k, (n, start) in enumerate(man["r"]):
+        assert start == len(raws)
+        for rec in txt("ltr%d" % k, n).split("\0")[:-1]:
+            raws.append([e.split("\x02", 1) for e in rec.split("\x01")] if rec else [])
+    return core, fs, raws
+
+
+def app_script(html):
+    return re.search(r'<script type="text/x-lt-app" id="lt-app">(.*?)</script>', html, re.S).group(1)
+
+
 def check_native(a, scen, D, check):
     evd = os.path.join(HERE, "scenario_evtx")
     hosts = ("WS01", "FS01", "DC01", "WS02")
@@ -395,6 +418,21 @@ def main():
     ext = re.findall(r'(?:src|href)\s*=\s*["\'](?:https?:)?//', html)
     check("HTML report contains the forensic report export", "function expBuild" in html and "function openExport" in html)
     check("HTML report has no external resources", not ext and "__DATA__" not in html, str(ext[:3]))
+    J = json.load(open(os.path.join(a.out, "report.json"), encoding="utf-8"))
+    try:
+        core, fs, raws = unpack_report(html)
+        same_core = all(json.dumps(core[k], sort_keys=True) == json.dumps(J[k], sort_keys=True) for k in J if k not in ("f", "meta")) and core["f"] == []
+        noraw = [dict(f, ev={k: v for k, v in f["ev"].items() if k != "raw"}) for f in J["f"]]
+        clean = lambda s: "".join("\ufffd" if ord(c) <= 2 else c for c in s)
+        same_raw = len(raws) == len(J["f"]) and all([[clean(k), clean(v)] for k, v in f["ev"]["raw"]] == r for f, r in zip(J["f"], raws))
+        check("HTML report: the packed data (compressed blocks) is exactly the analysis, findings and raw event fields", same_core and fs == noraw and same_raw,
+              f"core {same_core}, findings {fs == noraw} ({len(fs)}/{len(J['f'])}), raw {same_raw}")
+    except Exception as e:
+        check("HTML report: the packed data (compressed blocks) is exactly the analysis, findings and raw event fields", False, repr(e)[:300])
+    app = app_script(html)
+    decl = collections.Counter(re.findall(r"^(?:const|let|var|class|function\*?|async function)\s+([A-Za-z_$][\w$]*)", app, re.M))
+    dup = [k for k, n in decl.items() if n > 1]
+    check("HTML report: no top-level name is declared twice in the report script", not dup and len(decl) > 100, str(dup))
     if not a.no_evtx:
         check_native(a, scen, D, check)
     check_zones(a, scen, D, check)

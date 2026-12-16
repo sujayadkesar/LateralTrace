@@ -142,7 +142,14 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
         max_per_rule: if cfg.max_per_rule == 0 { 20000 } else { cfg.max_per_rule },
         chain_window_us: (cfg.chain_window_h.unwrap_or(24.0).max(0.0) * 3_600_000_000.0) as i64,
     };
+    let t_cor = std::time::Instant::now();
+    if std::env::var_os("LT_PROFILE").is_some() {
+        eprintln!("[profile] reading total {:.2} s", t0.elapsed().as_secs_f64());
+    }
     let a = correlate::correlate(infos, all, &opts);
+    if std::env::var_os("LT_PROFILE").is_some() {
+        eprintln!("[profile] correlate total {:.2} s", t_cor.elapsed().as_secs_f64());
+    }
 
     prog.set_stage("Writing HTML report");
     let meta = report::Meta {
@@ -152,7 +159,11 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
         elapsed: t0.elapsed().as_secs_f64(),
         command: cfg.command.clone(),
     };
+    let t_rep = std::time::Instant::now();
     let html = report::render(&a, &meta);
+    if std::env::var_os("LT_PROFILE").is_some() {
+        eprintln!("[profile] report {:.2} s, {} bytes", t_rep.elapsed().as_secs_f64(), html.len());
+    }
     if let Some(parent) = cfg.output.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
@@ -221,6 +232,7 @@ const HELP: &str = "LateralTrace - remote access & lateral movement analyzer for
 
 USAGE
   LateralTrace.exe                       start the graphical interface
+  LateralTrace.exe gui <input>...        start it with these inputs already listed
   LateralTrace.exe analyze [options] <input>...
   LateralTrace.exe evtx-xml <file.evtx>  print every record of an event log as XML, one per line,
                                          as the native reader renders it (recovered records are
@@ -385,7 +397,7 @@ fn main() {
         #[cfg(windows)]
         {
             gui::detach_console_if_owned();
-            gui::run();
+            gui::run(Vec::new());
             return;
         }
         #[cfg(not(windows))]
@@ -393,6 +405,13 @@ fn main() {
             print!("{}", HELP);
             return;
         }
+    }
+    // `gui [inputs...]`: the window, with these inputs already listed
+    #[cfg(windows)]
+    if args[1] == "gui" {
+        gui::detach_console_if_owned();
+        gui::run(args[2..].to_vec());
+        return;
     }
     if args[1] == "evtx-xml" {
         std::process::exit(evtx_xml(&args[2..]));

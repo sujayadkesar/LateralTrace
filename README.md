@@ -42,7 +42,8 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 - **A report that reads like an incident write-up.** It opens with the headline, key numbers and an executive summary. Then comes a scroll-driven story: a fixed visual on the left replays the attack while the clock ticks forward, and the narrative on the right walks through each step with its evidence and how to detect it.
 - **An attack flow you can follow.** Hosts are laid out left to right in the order they were reached, and time runs downwards. Every arrow is one hop: who went where, how, with which account, and when. Inbound and outbound are always clear.
 - **A propagation map**, from entry points to each further hop. Double-click any host to see only what came in (left) and what went out (right).
-- **A forensic report to hand over.** One click builds a print-ready A4 document: cover, document control, executive summary, scope and evidence items, methodology, key findings with their original fields, attack path, timeline, hosts, accounts, indicators of compromise, ATT&CK mapping, recommendations, limitations and an evidence index. Open it and print to PDF, or keep the HTML.
+- **A forensic report to hand over.** One click builds a print-ready A4 document: cover, document control, an executive summary with an *incident at a glance* table, the propagation map and activity charts, scope and evidence items, methodology, key findings with their original fields, attack path, activity by phase, timeline, hosts, accounts, indicators of compromise, ATT&CK mapping, recommendations, limitations and an evidence index. Open it and print to PDF, or keep the HTML. **Advanced settings** limit it to chosen hosts, accounts, a time range or a minimum severity, and the same scope can be saved as an **Excel workbook** with every finding and its raw event fields.
+- **Large cases stay usable.** The report packs its data compressed and unpacks it in the browser, so a multi-server case with more than a million findings still opens, with every finding and every raw field kept.
 - **Replay and export.** You can play the intrusion back at up to 8× speed, filter by method (RDP, SSH, SMB, PsExec, WinRM and more), and save the playback as an **MP4/WebM video** (with live progress while it records) or the view as a PNG.
 - **Filters that apply everywhere:**
   - a calendar date and time range;
@@ -51,12 +52,12 @@ The result is a single HTML report that tells the story of the intrusion. Every 
   - Excel-style sort and filter on every column.
 
   Category counts follow the filters, and *Clear all filters* resets everything.
-- **Any time zone.** Show every timestamp in UTC, IST, your local zone or any IANA zone. The report converts everything, including the calendar, the charts and the exports.
+- **Any time zone.** Servers in IST, PST and UTC are correlated on one UTC time line. Each host's own configured zone is read from its registry and listed, l2tcsv exported in local time is converted, and the report shows every timestamp in UTC, IST, your local zone or any IANA zone, including the calendar, the charts and the exports.
 - **Event logs in seconds.** Point it at a triage collection's `winevt\Logs` folder and it reads the `.evtx` files itself: no plaso run first. Records left in unused space by a cleared or overwritten log are recovered and marked as such.
 - **Evidence first.** Click any finding to see the source file, row and line (or event log and record), the parser, the original fields, and the rule that flagged it with its references.
 - **Deterministic.** The same input always gives the same findings, IDs, chains and story. Conclusions come from documented rules applied to concrete rows, not from statistics.
 - **Fast and self-contained:**
-  - a native 3 MB exe for Windows 10/11 x64 that uses only system DLLs;
+  - a native 4 MB exe for Windows 10/11 x64 that uses only system DLLs;
   - streams millions of rows on every core;
   - runs fully offline;
   - the report has no CDN or network access, so it works from a USB stick and can be archived with the case.
@@ -65,10 +66,10 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 
 1. **Download** [`LateralTrace.exe`](https://github.com/sujayadkesar/LateralTrace/releases/latest/download/LateralTrace.exe) from the [latest release](https://github.com/sujayadkesar/LateralTrace/releases/latest). No installer is needed.
 2. **Create timelines** with plaso, one per host or all together (see the table below), **or** use the event logs of a triage collection as they are (`C\Windows\System32\winevt\Logs`).
-3. **Run** `LateralTrace.exe`, drag the timelines or folders onto the window (or use **Add event logs…**), and click **Analyze**.
+3. **Run** `LateralTrace.exe`, drag the timelines or folders onto the window (or use **Add files**, **Add folder** or **Event logs**, which open the Explorer picker), and click **Analyze**.
 4. Click **Open report**.
 
-<p align="center"><img src="docs/images/gui.png" alt="LateralTrace window" width="560"></p>
+<p align="center"><img src="docs/images/gui.png" alt="LateralTrace window: evidence list with type badges, case and run, activity log" width="760"></p>
 
 For scripts, the same exe also has a command line:
 
@@ -149,13 +150,15 @@ You can try it with [`docs/sample-report.html`](docs/sample-report.html): downlo
 
 *Forensic report* builds a self-contained, print-ready document from the analysis, in the time zone the report is showing. You fill in the title, case reference, analyst, organisation and classification (Confidential, TLP and so on), choose the sections, how much of the timeline to include, and whether to use all findings or only the ones matching the current filters. You can add your own notes to the executive summary.
 
+**Advanced settings** narrow the document to what you choose: hosts and accounts (checklists with search), a time range and a minimum severity. The panel shows how many findings are in scope, and the cover and executive summary state the scope. **Excel workbook** saves the same scope as an `.xlsx` with one sheet each for the summary, findings, raw event fields, paths, chains, hosts, accounts, addresses, ATT&CK, evidence items and rules.
+
 The document has a cover page, document control and contents, then:
 
-1. executive summary with key figures and the narrative;
-2. scope and evidence: each input file as an evidence item (E1, E2 …) with its host, rows, size, time span and parse errors, and each host's own address and default gateway;
+1. executive summary with key figures, an *incident at a glance* table (each aspect of the intrusion with its evidence), the propagation map, activity over time and findings by severity;
+2. scope and evidence: each input file as an evidence item (E1, E2 …) with its host, rows, size, time span and parse errors, each host's own address and default gateway, and each host's configured time zone;
 3. methodology;
 4. key findings, each with time, host, source, account, process, command line, the reasons it was flagged, ATT&CK, the rule, and its original plaso fields;
-5. attack path: first access, pivot chains and every source → target path;
+5. attack path: first access, pivot chains and every source → target path, and the activity by phase, one table per phase;
 6. timeline of significant events, grouped by day;
 7. hosts and 8. accounts;
 9. indicators of compromise: addresses, URLs, accounts, persistence, tools and command lines;
@@ -170,8 +173,10 @@ Pages carry the classification at the top and the case and page number at the bo
 
 - **json_line and `.plaso`:** timestamps are UTC microseconds.
 - **Dynamic CSV:** the `datetime` column is ISO 8601 with an explicit offset, so any output zone is converted correctly.
-- **l2tcsv:** has separate `date`, `time` and `timezone` columns. LateralTrace reads it as UTC, so export l2tcsv with the default UTC zone.
+- **l2tcsv:** has separate `date`, `time` and `timezone` columns; date and time are in the zone the `timezone` column names. LateralTrace converts them to UTC: fixed offsets directly, named zones with daylight saving through the ICU library that ships with Windows 10 1903+ and 11. A zone it cannot convert is listed in the file's warnings.
 - **Event logs read natively:** each record's creation time is a Windows FILETIME in UTC; it is rounded to the microsecond as plaso does.
+
+**Servers in different zones.** Windows records event times in UTC whatever the computer's time zone is, and plaso keeps them in UTC. So when one server is set to IST, one to PST and one to UTC, their events are compared on one time line and pivot chains across them are in the right order. Each host's configured zone (`TimeZoneKeyName` and offset) is read from its registry rows or from the SYSTEM hive next to its event logs, and listed in *Sources & method* and in the forensic report. It matters for times that applications write in local time, and for what the users of that host saw.
 
 **What LateralTrace does:** it normalises everything to UTC internally. The report opens in UTC. The **Show times in** menu (bottom left) switches the whole report to another zone and converts every view: the story, both graphs, the tables, the calendar, the histograms and the CSV/JSON exports. The zones offered are:
 
@@ -185,6 +190,7 @@ The choice is remembered in that browser. Daylight-saving changes are handled fo
 
 ```
 LateralTrace.exe                       start the graphical interface
+LateralTrace.exe gui <input>...        start it with these inputs already listed
 LateralTrace.exe analyze [options] <input>...
 LateralTrace.exe evtx-xml <file.evtx>  print every record of an event log as XML, one per line
 
@@ -256,6 +262,8 @@ On a 12-core machine, the five-host scenario scaled with `--noise 400000` takes 
 
 Event logs are read the same way, chunk by chunk across all cores: a server's `winevt\Logs` folder of about 600 MB (900,000 records) takes **under 8 s**.
 
+Large cases: three servers with about ten million rows and 1.2 million findings take under a minute from start to report. The report packs its data compressed (raw event fields are unpacked only when you open a finding), so it stays small enough for a browser to open.
+
 ## Building from source
 
 LateralTrace builds with the Rust GNU toolchain, so Visual Studio is not needed.
@@ -283,13 +291,14 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - log clearing, TeamViewer, rclone and a chisel tunnel.
 
   Benign noise is mixed in, including machine-account logons that must be ignored.
-- **`testdata/verify_report.py`** runs the analyser and makes 76 checks:
+- **`testdata/verify_report.py`** runs the analyser and makes 83 checks:
   - every detection and edge;
   - first access and the `203.0.113.45 → WS01 → FS01 → DC01` pivot chain;
   - host and account summaries, story references and evidence;
   - real-world plaso variants: duplicate evtx records, WinRM client attribution, a host's own address and gateway from its registry, SMB share reconnect noise;
   - run-to-run determinism;
-  - that the HTML has no external resources and includes the forensic report export;
+  - that the HTML has no external resources, includes the forensic report export, and that its packed data unpacks to exactly the analysis;
+  - time zones: each host's configured zone from CSV, `.plaso` and the SYSTEM hive, and l2tcsv exports in Asia/Kolkata and America/Los_Angeles giving the same findings at the same UTC times as the UTC export;
   - native event logs: every record reads exactly as Windows' event log API renders it (on Windows), every event-log finding, edge and the pivot chain of the plaso run are found again from the `.evtx` folders, evidence cites log and record, and damaged logs are handled: a record recovered from a cleared log, a corrupted record, a truncated copy, empty and non-EVTX files.
 
 Every push and pull request is built and tested by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)); pushing a `v*` tag publishes the release with the exe and its SHA-256 ([`release.yml`](.github/workflows/release.yml)).
@@ -303,7 +312,7 @@ The detection rules contain the command-line strings of attack tools, so a signa
 - A timeline only contains what was logged, retained and parsed. When there is no finding, that does not prove there was no activity.
 - In dynamic and l2tcsv output, event messages come from plaso's formatter. The `Strings: [...]` list is parsed by position, using the documented EventData order for each event ID. When `xml_string` is available (json_line, `.plaso` or additional fields), names are read from the XML instead.
 - Artefacts without a host field (registry, prefetch, file system) are attributed to the host of their timeline file.
-- Very large inputs, such as a domain controller's multi-gigabyte Security log, can give more than a million findings (most of them the DC authenticating the rest of the domain). They need several GB of memory and produce a report too large for a browser to open.
+- Very large inputs, such as a domain controller's multi-gigabyte Security log, can give more than a million findings (most of them the DC authenticating the rest of the domain). They need several GB of memory, and the report takes a few seconds to unpack when it opens.
 - Event logs read natively: only the `.evtx` format (Windows Vista and later); legacy `.evt` logs need plaso. A string value ends at its first NUL character, as Windows shows it. Records Windows itself no longer lists (in chunks the header does not count yet, or in unused space) are still read, so counts can be higher than in Event Viewer.
 
 ## Project layout
@@ -311,7 +320,8 @@ The detection rules contain the command-line strings of attack tools, so a signa
 | Path | Purpose |
 |---|---|
 | `src/main.rs` | command line and the shared analysis pipeline |
-| `src/gui.rs` | Win32 GUI (windows-sys, no framework) |
+| `src/gui.rs` | Win32 GUI (windows-sys, no framework; GDI and GDI+ drawing) |
+| `src/tz.rs` | time zone conversion for l2tcsv local times (fixed offsets and ICU) |
 | `src/input.rs` | format detection, streaming readers, worker pool |
 | `src/sqlite.rs` | read-only SQLite B-tree reader for `.plaso` |
 | `src/evtx.rs` | plaso evtx message, strings and XML parsing; EventData templates |

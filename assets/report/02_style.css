@@ -1,3 +1,14 @@
+/* loading screen: shown while the packed report data is unpacked */
+.lt-load { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; background: #f5f6fa; animation: lt-in .25s .35s both; }
+@keyframes lt-in { from { opacity: 0; } to { opacity: 1; } }
+.lt-load.err { animation: none; }
+.lt-lbox { width: 360px; text-align: center; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; color: #0f172a; }
+.lt-lt { font-weight: 700; font-size: 17px; margin: 10px 0 14px; }
+.lt-lbar { height: 6px; border-radius: 6px; background: #e5e7ef; overflow: hidden; }
+.lt-lbar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #4f46e5, #6d5cf6); border-radius: 6px; transition: width .15s; }
+.lt-lmsg { margin-top: 10px; color: #64748b; font-size: 12.5px; }
+.lt-load.err .lt-lmsg { color: #b91c1c; text-align: left; white-space: pre-wrap; }
+@media print { .lt-load { display: none !important; } }
 :root {
   --bg: #f5f6fa; --panel: #fff; --line: #e5e7ef; --line2: #eff1f6; --ink: #0f172a; --ink2: #334155; --mut: #64748b; --mut2: #94a3b8;
   --pri: #4f46e5; --pri-d: #3730a3; --pri2: #eef2ff; --pri3: #c7d2fe;
@@ -79,6 +90,7 @@ select:focus, input:focus { border-color: var(--pri); box-shadow: 0 0 0 3px rgba
 .fbar .search { flex: 1 1 200px; position: relative; }
 .fbar .btn, .fbar .seg button { padding: 6px 10px; }
 .fbar .search input { width: 100%; padding-left: 34px; }
+.fbar .search .qs { position: absolute; right: 30px; top: 50%; transform: translateY(-50%); font-size: 11.5px; color: #4f46e5; background: #eef2ff; border-radius: 6px; padding: 1px 7px; pointer-events: none; }
 .fbar .search svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--mut); }
 .fbar .count { margin-left: auto; font-size: 12.5px; color: var(--mut); white-space: nowrap; }
 .fbar .count b { color: var(--ink); }

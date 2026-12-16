@@ -1,7 +1,31 @@
 # Changelog
 
-## Unreleased
+## 2.3.0
 
+### Large cases open in the browser
+- **Packed report data.** The report stores its findings and raw event fields compressed (deflate, base64) in blocks that the browser unpacks when the report opens, with a progress bar. Raw event fields are decoded only when a finding is opened or searched. A multi-server case with more than a million findings now gives a report that is many times smaller and opens in any modern browser, where before it could be hundreds of MB and stay blank. Nothing is left out: every finding, every evidence field and every view is still in the one offline HTML file.
+- **Faster correlation of large cases:** brute-force and spraying bursts look up the following successful logons through an index instead of a scan. On a three-server case of about ten million rows this took correlation from about 8 minutes to 16 seconds, with identical output.
+
+### Servers in different time zones
+- **l2tcsv in local time** is converted to UTC: psort writes l2tcsv date and time in the zone of its `timezone` column (`--output_time_zone`). Fixed offsets are converted directly, named zones (with daylight saving) through the ICU library that Windows 10 1903+ and 11 ship. Before, those times were read as UTC. A zone that cannot be converted is reported in the file's warnings.
+- **Each host's own time zone** (TimeZoneKeyName and offset) is read from its registry rows (plaso) or from the SYSTEM hive next to its event logs, and shown in *Sources & method* and in the forensic report's scope section. Windows records event times in UTC whatever this setting is, so events from an IST, a PST and a UTC server are compared on one time line.
+- Checked with an l2tcsv rewritten in Asia/Kolkata and in America/Los_Angeles: the same findings at the same UTC times as the UTC export.
+
+### Forensic report export
+- **Advanced settings:** export the report for chosen hosts, accounts, a time range and a minimum severity only. The panel shows how many findings are in scope, and the scope is stated on the cover and in the executive summary.
+- **Excel workbook:** every finding in scope with its evidence and raw event fields, the paths, chains, hosts, accounts, addresses, ATT&CK techniques, evidence items and rules, one sheet each (.xlsx, written by the report itself).
+- **Figures:** the propagation map (hosts in the order they were reached, line colour by access method, the first access outlined; large cases draw the most significant hosts and group the rest), activity over time by severity, and findings by severity.
+- **Tables instead of long text:** the narrative is now an *Incident at a glance* table (initial access, access from the internet, password guessing, lateral movement, pivot chains, accounts, remote execution and so on, each with its evidence) and an *Activity by phase* section with one table per phase.
+- **Appendices no longer run off the page:** long values wrap, wide tables fit the A4 width, and dates and times stack in narrow columns.
+
+### Window
+- **New look:** a dark window in three cards (Evidence, Case & run, Activity), anti-aliased and drawn by LateralTrace itself with Windows' own GDI and GDI+, so it still needs no runtime. The evidence list shows each input's type (PLASO, CSV, JSONL, EVTX, FOLDER), its host for event-log folders, and its size; a status pill and a progress bar show the run.
+- **Add folder** and **Event logs** use the same Explorer-style picker as *Add files* (address bar, navigation pane, several folders at once) instead of the folder tree.
+- `LateralTrace.exe gui <input>...` starts the window with those inputs already listed.
+- Enter starts the analysis; Delete removes the selected inputs; clicking the empty list opens *Add files*.
+
+### Fixes
+- **Records with the same record number after a log was cleared** are no longer merged: a cleared log restarts its record numbers, so a record recovered from unused space can carry the number of a different, later event. Duplicate detection now also compares the record's own creation time.
 - Report text describes the evidence that was actually analysed: the incident report, *Sources & method*, the narrative and the forensic report export now speak of Windows event logs, event-log records and record numbers for native input (before, some sentences said "plaso timeline files" and "rows" for every input). Evidence panels show "Parser" and "Original event fields" for native records.
 - The duplicate-record note explains both causes: plaso writing a record once per timestamp type, and a recovered record repeating a live one.
 - The exe's file description and the package description mention Windows event logs.

@@ -19,6 +19,7 @@ const TEMPLATE: &str = concat!(
     include_str!("../assets/report/07_graph.js"),
     include_str!("../assets/report/08_views.js"),
     include_str!("../assets/report/08b_export.js"),
+    include_str!("../assets/report/08c_figures.js"),
     include_str!("../assets/report/09_main.js"),
     include_str!("../assets/report/10_tail.html"),
 );
@@ -31,7 +32,7 @@ pub struct Meta {
     pub command: String,
 }
 
-fn finding_json(j: &mut Jw, f: &Finding) {
+fn finding_json(j: &mut Jw, f: &Finding, raw: bool) {
     j.obj();
     j.ki("i", f.id as i64);
     j.ki("t", f.ts);
@@ -81,11 +82,13 @@ fn finding_json(j: &mut Jw, f: &Finding) {
     j.key("ev").obj();
     j.ki("f", f.ev.file as i64).ki("row", f.ev.row as i64).ki("line", f.ev.line as i64);
     j.ks("ls", &f.ev.log_source).ks("art", &f.ev.artifact).ks("par", &f.ev.parser).ks("tsd", &f.ev.ts_desc);
-    j.key("raw").arr();
-    for (k, v) in &f.ev.raw {
-        j.arr().str(k).str(&truncate(v, 20000)).end_arr();
+    if raw {
+        j.key("raw").arr();
+        for (k, v) in &f.ev.raw {
+            j.arr().str(k).str(&truncate(v, 20000)).end_arr();
+        }
+        j.end_arr();
     }
-    j.end_arr();
     j.end_obj();
     if !f.extra_refs.is_empty() {
         j.key("xr").arr();
@@ -98,6 +101,11 @@ fn finding_json(j: &mut Jw, f: &Finding) {
 }
 
 pub fn build_json(a: &Analysis, meta: &Meta) -> String {
+    build_json_with(a, meta, true)
+}
+
+/// The report data. `findings`: false leaves `f` empty (the HTML report packs findings itself).
+fn build_json_with(a: &Analysis, meta: &Meta, findings: bool) -> String {
     let (paras, key) = story::build(a);
     let mut j = Jw::new();
     j.obj();
@@ -160,9 +168,9 @@ pub fn build_json(a: &Analysis, meta: &Meta) -> String {
     j.end_arr();
     // findings
     j.key("f").arr();
-    for f in &a.findings {
-        if !f.lite {
-            finding_json(&mut j, f);
+    if findings {
+        for f in a.findings.iter().filter(|f| !f.lite) {
+            finding_json(&mut j, f, true);
         }
     }
     j.end_arr();
@@ -324,9 +332,136 @@ pub fn build_json(a: &Analysis, meta: &Meta) -> String {
     j.s
 }
 
+/// Findings per packed block (without their raw event fields).
+const F_BLOCK: usize = 10_000;
+/// Raw event fields per packed block, uncompressed bytes (a block is unpacked when one of its
+/// findings is opened, exported or searched).
+const R_BLOCK: usize = 4 << 20;
+
+/// Raw event fields as searchable text: `key \x02 value` joined by \x01, each finding ended by \x00.
+fn raw_text(out: &mut String, f: &Finding) {
+    let clean = |out: &mut String, s: &str| {
+        for c in s.chars() {
+            out.push(if (c as u32) <= 2 { '\u{fffd}' } else { c });
+        }
+    };
+    for (i, (k, v)) in f.ev.raw.iter().enumerate() {
+        if i > 0 {
+            out.push('\x01');
+        }
+        clean(out, k);
+        out.push('\x02');
+        clean(out, &truncate(v, 20000));
+    }
+    out.push('\x00');
+}
+
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        s.push(A[(n >> 18) as usize & 63] as char);
+        s.push(A[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+/// Raw-deflate each block, in parallel; returns base64 text per block.
+fn pack(blocks: &[String]) -> Vec<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let out: Vec<std::sync::Mutex<String>> = blocks.iter().map(|_| std::sync::Mutex::new(String::new())).collect();
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(blocks.len().max(1)).min(16);
+    std::thread::scope(|sc| {
+        for _ in 0..n {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= blocks.len() {
+                    break;
+                }
+                let z = miniz_oxide::deflate::compress_to_vec(blocks[i].as_bytes(), 6);
+                *out[i].lock().unwrap() = base64(&z);
+            });
+        }
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap()).collect()
+}
+
+/// The HTML report. Its data is packed: deflate-compressed, base64 text in inert script
+/// elements, unpacked by the page (no single huge string, so reports of any size open).
+/// Findings are unpacked at load; their raw event fields stay packed until needed.
 pub fn render(a: &Analysis, meta: &Meta) -> String {
-    let data = build_json(a, meta);
+    let core = build_json_with(a, meta, false);
+    let core_len = core.len();
+    let emb: Vec<&Finding> = a.findings.iter().filter(|f| !f.lite).collect();
+    let mut blocks: Vec<String> = vec![core];
+    let mut fman = Vec::new();
+    for c in emb.chunks(F_BLOCK) {
+        let mut j = Jw::new();
+        j.arr();
+        for f in c {
+            finding_json(&mut j, f, false);
+        }
+        j.end_arr();
+        fman.push((j.s.len(), c.len()));
+        blocks.push(j.s);
+    }
+    let mut rman = Vec::new();
+    let mut cur = String::new();
+    let mut start = 0usize;
+    for (i, f) in emb.iter().enumerate() {
+        raw_text(&mut cur, f);
+        if cur.len() >= R_BLOCK || i + 1 == emb.len() {
+            rman.push((cur.len(), start));
+            blocks.push(std::mem::take(&mut cur));
+            start = i + 1;
+        }
+    }
+    let packed = pack(&blocks);
+    drop(blocks);
+    let nf = fman.len();
+    let mut man = Jw::new();
+    man.obj();
+    man.key("c").int(core_len as i64);
+    man.key("f").arr();
+    for (n, cnt) in &fman {
+        man.arr().int(*n as i64).int(*cnt as i64).end_arr();
+    }
+    man.end_arr();
+    man.key("r").arr();
+    for (n, st) in &rman {
+        man.arr().int(*n as i64).int(*st as i64).end_arr();
+    }
+    man.end_arr();
+    man.end_obj();
+    let total: usize = packed.iter().map(|p| p.len() + 64).sum::<usize>() + TEMPLATE.len() + 4096;
+    let mut payload = String::with_capacity(total);
+    payload.push_str("<script type=\"application/json\" id=\"lt-man\">");
+    payload.push_str(&man.s);
+    payload.push_str("</script>\n");
+    for (i, p) in packed.iter().enumerate() {
+        let id = if i == 0 {
+            "ltc".to_string()
+        } else if i <= nf {
+            format!("ltf{}", i - 1)
+        } else {
+            format!("ltr{}", i - 1 - nf)
+        };
+        payload.push_str("<script type=\"application/x-lt\" id=\"");
+        payload.push_str(&id);
+        payload.push_str("\">");
+        payload.push_str(p);
+        payload.push_str("</script>\n");
+    }
     let title = if meta.case.is_empty() { "LateralTrace report".to_string() } else { format!("LateralTrace — {}", meta.case) };
     let title_html = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    TEMPLATE.replacen("__TITLE__", &title_html, 1).replacen("\"__DATA__\"", &data, 1)
+    let (head, rest) = TEMPLATE.split_once("__PAYLOAD__").expect("template payload marker");
+    let mut html = String::with_capacity(total);
+    html.push_str(&head.replacen("__TITLE__", &title_html, 1));
+    html.push_str(&payload);
+    html.push_str(rest);
+    html
 }

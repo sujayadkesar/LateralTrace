@@ -190,6 +190,15 @@ fn acct_key(user: &str, domain: &str) -> String {
 
 pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Analysis {
     let mut warnings = Vec::new();
+    // LT_PROFILE=1: time of each step on stderr
+    let prof = std::env::var_os("LT_PROFILE").is_some();
+    let mut t_lap = std::time::Instant::now();
+    let mut lap = |name: &str| {
+        if prof {
+            eprintln!("[profile] {:<28} {:>9.2} s", name, t_lap.elapsed().as_secs_f64());
+            t_lap = std::time::Instant::now();
+        }
+    };
     // ---- 0. host attribution
     for f in out.findings.iter_mut() {
         // "-" is the placeholder Windows and plaso write for "no value"
@@ -228,8 +237,10 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             }
         }
     }
+    lap("before 1. deterministic order");
     // ---- 1. deterministic order
     out.findings.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.ev.file.cmp(&b.ev.file)).then(a.ev.row.cmp(&b.ev.row)).then(a.rule.cmp(b.rule)).then(a.title.cmp(&b.title)));
+    lap("before 1b. one event-log record, one find");
     // ---- 1b. one event-log record, one finding: newer plaso versions write every evtx record
     // once per timestamp ("Creation Time" and "Content Modification Time"), and a record
     // recovered from unused space can repeat a live one; either would double every count.
@@ -251,6 +262,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             dup_records
         ));
     }
+    lap("before 2. aggregation of artefact duplic");
     // ---- 2. aggregation of artefact duplicates (MACB timestamps, repeated values)
     let mut agg: HashMap<String, usize> = HashMap::new();
     let mut fs: Vec<Finding> = Vec::with_capacity(out.findings.len());
@@ -279,6 +291,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         f.id = i as u32;
     }
 
+    lap("before 3. IP -> host name resolution");
     // ---- 3. IP -> host name resolution
     let mut res_map: BTreeMap<String, (BTreeMap<String, u64>, Vec<u32>)> = BTreeMap::new();
     for f in &fs {
@@ -420,6 +433,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         ));
     }
 
+    lap("before 3b. account identity: a bare user");
     // ---- 3b. account identity: a bare user name that matches exactly one DOMAIN\user seen in the
     // evidence is that account (e.g. "adm_kenny" from an RDP event and "LDHK\adm_kenny" from 4624)
     let mut by_bare: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -448,6 +462,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         canon.get(&k).cloned().unwrap_or(k)
     };
 
+    lap("before 4. logon sessions");
     // ---- 4. logon sessions
     let mut sessions: Vec<Session> = Vec::new();
     let mut sess_idx: HashMap<(String, u64), Vec<usize>> = HashMap::new();
@@ -632,6 +647,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         fs.push(f);
     }
 
+    lap("before 5. inferred sources for inbound e");
     // ---- 5. inferred sources for inbound execution artefacts without a source
     let mut net_logons: HashMap<String, Vec<(i64, u32)>> = HashMap::new();
     for f in &fs {
@@ -682,6 +698,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         ));
     }
 
+    lap("before 6. brute force / password sprayin");
     // ---- 6. brute force / password spraying
     let mut fails: BTreeMap<(String, String), Vec<u32>> = BTreeMap::new();
     for f in &fs {
@@ -702,6 +719,17 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     }
     for n in net.iter().filter(|n| n.kind == "gateway") {
         shared.insert(n.ip.clone(), format!("this is the default gateway of {}, so connections through it are forwarded or NAT'd", n.host));
+    }
+    // successful inbound logons by (host, source) in time order, for "success after brute force"
+    let mut succ_ix: HashMap<(&str, &str), Vec<u32>> = HashMap::new();
+    for s in &fs {
+        if s.outcome == Outcome::Ok && s.dir == Dir::In && !s.method.is_empty() && !is_anonymous(&s.user) {
+            let k = if !s.src_ip.is_empty() { s.src_ip.as_str() } else { s.src_host.as_str() };
+            succ_ix.entry((s.host.as_str(), k)).or_default().push(s.id);
+        }
+    }
+    for v in succ_ix.values_mut() {
+        v.sort_by_key(|&i| (fs[i as usize].ts, i));
     }
     let mut new_findings: Vec<Finding> = Vec::new();
     for ((host, src), ids) in &fails {
@@ -768,16 +796,13 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             // success after brute force
             let window_end = last.ts + 3_600_000_000;
             // the success must be for an account that was being guessed (or any account during spraying)
-            let succ = fs.iter().find(|s| {
-                s.outcome == Outcome::Ok
-                    && s.dir == Dir::In
-                    && s.host == *host
-                    && src_key(s) == *src
-                    && s.ts >= first.ts
-                    && s.ts <= window_end
-                    && !s.method.is_empty()
-                    && !is_anonymous(&s.user)
-                    && (spray || users.contains_key(&s.user.to_ascii_lowercase()) || users.keys().all(|u| u.is_empty()))
+            let succ = succ_ix.get(&(host.as_str(), src.as_str())).and_then(|v| {
+                let from = v.partition_point(|&i| fs[i as usize].ts < first.ts);
+                v[from..]
+                    .iter()
+                    .map(|&i| &fs[i as usize])
+                    .take_while(|s| s.ts <= window_end)
+                    .find(|s| spray || users.contains_key(&s.user.to_ascii_lowercase()) || users.keys().all(|u| u.is_empty()))
             });
             let bf_id = (fs.len() + new_findings.len()) as u32;
             f.id = bf_id;
@@ -884,6 +909,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     }
     fs.extend(new_findings);
 
+    lap("before 7. detail caps (deterministic: ea");
     // ---- 7. detail caps (deterministic: earliest kept; medium+ and referenced findings always kept)
     for s in &sessions {
         fs[s.logon_fid as usize].session = s.id as i64;
@@ -927,6 +953,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         warnings.push(format!("Rule {}: {} of {} low/info findings are listed in detail (earliest first); all {} are counted in edges and summaries", r, k, t, t));
     }
 
+    lap("before 8. graph edges");
     // ---- 8. graph edges
     // Analysed hosts: a workstation name reported by the remote side is attacker-controlled,
     // so an external (public) IP is the stronger identity unless the name is a host we hold data for.
@@ -1027,6 +1054,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         e.ok_times.dedup();
     }
 
+    lap("before 9. nodes");
     // ---- 9. nodes
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
     let touch = |nodes: &mut BTreeMap<String, Node>, id: &str, ts: i64, last: i64, sev: u8| {
@@ -1111,6 +1139,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         }
     }
 
+    lap("before 10. pivot chains");
     // ---- 10. pivot chains
     let chain_edges: Vec<usize> = (0..edges.len()).filter(|&i| !edges[i].ok_times.is_empty() && edges[i].method != "Kerberos TGS" && edges[i].method != "NTLM").collect();
     let mut by_src: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -1199,6 +1228,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     }
     let chains = kept;
 
+    lap("before 11. first access");
     // ---- 11. first access
     let remote_methods = ["RDP", "SSH", "VPN", "Network logon", "WinRM", "TeamViewer", "AnyDesk", "Interactive", "SMB", "PsExec", "WMI", "MSSQL", "VNC", "Telnet"];
     let mut first_access: Option<(u32, &'static str)> = None;
@@ -1210,6 +1240,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         first_access = Some((f.id, "Earliest medium-or-higher inbound remote access"));
     }
 
+    lap("before 12. host & account summaries");
     // ---- 12. host & account summaries
     let mut hosts: BTreeMap<String, HostSum> = BTreeMap::new();
     let label = |id: &str| id.split_once(':').map(|x| x.1.to_string()).unwrap_or_default();
@@ -1322,6 +1353,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         min_t = min_ts(min_t, fi.min_ts);
         max_t = max_ts(max_t, fi.max_ts);
     }
+    lap("summaries");
     Analysis {
         files,
         findings: fs,

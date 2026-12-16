@@ -1,5 +1,5 @@
 "use strict";
-const D = "__DATA__";
+const D = window.__LTD;
 /* ============================================================== basics */
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
@@ -143,6 +143,85 @@ function hay(f) {
   if (f.ev && f.ev.raw) for (const kv of f.ev.raw) s += "\u0001" + kv[1];
   return (f._h = s.toLowerCase());
 }
+/* ---------- raw event fields
+   Packed per block of findings (key \x02 value, joined by \x01, each finding ended by \x00) and
+   unpacked on demand: when a finding is opened or exported, or when a search reaches them. */
+const RAWM = window.__LTR || [];            // [[unpacked bytes, index of the block's first finding], …]
+const RAWT = RAWM.reduce((s, x) => s + x[0], 0);
+const RAWC = new Map();                      // block -> {t: text, o: offsets of each finding}, most recent last
+const RAWL = new Map();                      // block -> lower-case text (kept when all of it fits)
+function rawBlock(c) {
+  let b = RAWC.get(c);
+  if (b) { RAWC.delete(c); RAWC.set(c, b); return b; }
+  b = {t: LTZ.text("ltr" + c, RAWM[c][0]), o: null};
+  RAWC.set(c, b);
+  if (RAWC.size > 6) RAWC.delete(RAWC.keys().next().value);
+  return b;
+}
+function rawBlockOf(g) { let lo = 0, hi = RAWM.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (RAWM[m][1] <= g) lo = m; else hi = m - 1; } return lo; }
+/* the raw event fields of a finding: [[name, value], …] */
+function rawOf(f) {
+  const ev = f && f.ev;
+  if (!ev) return [];
+  if (ev.raw) return ev.raw;
+  if (ev.rp == null || !RAWM.length) return [];
+  try {
+    const c = rawBlockOf(ev.rp), b = rawBlock(c);
+    if (!b.o) { const o = [0], t = b.t; for (let i = t.indexOf("\0"); i >= 0; i = t.indexOf("\0", i + 1)) o.push(i + 1); b.o = o; }
+    const k = ev.rp - RAWM[c][1], s = b.o[k], e = b.o[k + 1] - 1;
+    if (s == null || !(e > s)) return [];
+    return b.t.slice(s, e).split("\u0001").map(x => { const i = x.indexOf("\u0002"); return i < 0 ? [x, ""] : [x.slice(0, i), x.slice(i + 1)]; });
+  } catch (e) { console.error(e); return [["(raw fields)", "could not be unpacked: " + e.message]]; }
+}
+function rawLower(c) {
+  let s = RAWL.get(c);
+  if (s == null) { s = rawBlock(c).t.toLowerCase(); if (RAWT <= 160e6) RAWL.set(c, s); }
+  return s;
+}
+/* findings of block c whose raw field values contain q -> hits (positions in F) */
+function rawScan(c, q, hits) {
+  const s = rawLower(c), base = RAWM[c][1];
+  let rec = 0, end = s.indexOf("\0"), p = s.indexOf(q);
+  while (p >= 0) {
+    while (end >= 0 && end < p) { rec++; end = s.indexOf("\0", end + 1); }
+    let i = p - 1;
+    while (i >= 0 && s.charCodeAt(i) > 2) i--;
+    if (i >= 0 && s.charCodeAt(i) === 2) { hits.add(base + rec); if (end < 0) break; p = s.indexOf(q, end + 1); }
+    else p = s.indexOf(q, p + 1);
+  }
+}
+/* search of the raw fields: small reports at once, large ones in the background (the views
+   update when it completes) */
+const RQ = {q: "", hits: null, done: true};
+let RQJOB = 0;
+const rawHit = f => RQ.hits !== null && RQ.q === FS.q && !!f.ev && RQ.hits.has(f.ev.rp);
+function rawSearch(q) {
+  if (q === RQ.q || !RAWM.length) return;
+  const job = ++RQJOB, prev = RQ.done && RQ.q && RQ.hits && q.indexOf(RQ.q) >= 0 ? RQ.hits : null;
+  RQ.q = q; RQ.hits = q ? new Set() : null; RQ.done = !q;
+  rawProgress(-1);
+  if (!q) return;
+  let todo;
+  if (prev) { const cs = new Set(); for (const g of prev) cs.add(rawBlockOf(g)); todo = [...cs].sort((a, b) => a - b); }
+  else todo = RAWM.map((_, i) => i);
+  const cost = todo.reduce((s, c) => s + (RAWL.has(c) ? RAWM[c][0] / 20 : RAWM[c][0]), 0);
+  if (cost <= 24e6) { for (const c of todo) rawScan(c, q, RQ.hits); RQ.done = true; return; }
+  let k = 0;
+  const tick = () => {
+    if (job !== RQJOB) return;
+    const t0 = performance.now();
+    try { while (k < todo.length && performance.now() - t0 < 80) rawScan(todo[k++], q, RQ.hits); }
+    catch (e) { console.error(e); k = todo.length; }
+    if (k < todo.length) { rawProgress(k / todo.length); setTimeout(tick, 0); return; }
+    RQ.done = true; rawProgress(-1); FVER++; updateFbar(); BUS.emit("filter");
+  };
+  rawProgress(0);
+  setTimeout(tick, 30);
+}
+function rawProgress(x) {
+  const el = $("#fb-qs");
+  if (el) { el.style.display = x < 0 ? "none" : ""; el.textContent = x < 0 ? "" : `searching raw event fields… ${Math.round(x * 100)}%`; }
+}
 /* account identity, mirroring the analyzer: DOMAIN (first label, upper case) \ user (lower case); a bare
    user name that matches exactly one DOMAIN\user is that account */
 function acctRaw(u, d) {
@@ -204,11 +283,11 @@ function passes(f, skip) {
   if (FS.from != null && skip !== "date") { if (!okTs(f.t) || f.t < FS.from || f.t > FS.to) return false; }
   if (FS.hostEx.size && skip !== "host" && FS.hostEx.has(f.h || "")) return false;
   if (FS.acctEx.size && skip !== "acct" && FS.acctEx.has(acctOf(f))) return false;
-  if (FS.q && hay(f).indexOf(FS.q) < 0) return false;
+  if (FS.q && hay(f).indexOf(FS.q) < 0 && !rawHit(f)) return false;
   return true;
 }
 function FV() { if (FVV !== FVER) { FVC = fActive() ? F.filter(f => passes(f)) : F; FVV = FVER; } return FVC; }
-function filterChanged() { FVER++; updateFbar(); BUS.emit("filter"); }
+function filterChanged() { rawSearch(FS.q); FVER++; updateFbar(); BUS.emit("filter"); }
 const inRange = t => FS.from == null || (okTs(t) && t >= FS.from && t <= FS.to);
 /* edges/sessions obey date, host and account filters through their own fields */
 function edgeAccounts(e) { return (e.users || []).map(u => ACANON.get(acctRaw(u[0])) || acctRaw(u[0])); }
@@ -271,7 +350,7 @@ function buildFbar() {
     <button class="btn fbtn" id="fb-acct">${ico("user")}<span>Accounts: all</span></button>
     <button class="btn fbtn" id="fb-host">${ico("host")}<span>Hosts: all</span></button>
     <div class="seg" id="fb-sev">${["All", "Low+", "Medium+", "High+", "Critical"].map((l, i) => `<button data-s="${i}"${i ? "" : ' class="on"'}>${l}</button>`).join("")}</div>
-    <div class="search">${ico("search")}<input type="search" id="fb-q" placeholder="Search host, IP, account, process, command line, raw fields…"></div>
+    <div class="search">${ico("search")}<input type="search" id="fb-q" placeholder="Search host, IP, account, process, command line, raw fields…"><span class="qs" id="fb-qs" style="display:none"></span></div>
     <button class="btn" id="fb-clear" disabled>${ico("x")}Clear all filters</button>
     <div class="count" id="fb-count"></div>`;
   $("#fb-date").onclick = e => openCalendar(e.currentTarget);
@@ -617,7 +696,8 @@ function openFinding(id) {
     fi.logs ? ["Event log record", evPos(fi, ev.row, ev.line)] : ["Row / line", evPos(fi, ev.row, ev.line, "  ·  ")],
     ["Original log source", ev.ls], ["Artifact", ev.art], [fi.logs ? "Parser" : "Plaso parser", ev.par], ["Timestamp meaning", ev.tsd]
   ]);
-  if (ev.raw && ev.raw.length) h += `<table class="t raw" style="margin-top:8px"><tbody>${ev.raw.map(kv => `<tr><td>${esc(kv[0])}</td><td>${esc(kv[1])}</td></tr>`).join("")}</tbody></table>`;
+  const raw = rawOf(f);
+  if (raw.length) h += `<table class="t raw" style="margin-top:8px"><tbody>${raw.map(kv => `<tr><td>${esc(kv[0])}</td><td>${esc(kv[1])}</td></tr>`).join("")}</tbody></table>`;
   if (f.xr && f.xr.length) h += `<h3 class="h">Further occurrences (${f.xr.length}${f.cnt > f.xr.length + 1 ? " of " + (f.cnt - 1) : ""})</h3><table class="t small"><thead><tr><th>Time</th><th>File</th><th>Location</th></tr></thead><tbody>` +
     f.xr.map(x => `<tr><td class="nowrap">${esc(fmtTs(x[3]))}</td><td>${esc(((FILES[x[0]] || {}).path || String(x[0])).split(/[\\/]/).pop())}</td><td>${esc(evPos(FILES[x[0]], x[1], x[2]))}</td></tr>`).join("") + `</tbody></table>`;
   if (f.rel && f.rel.length) h += `<h3 class="h">Related findings (${f.rel.length})</h3>` + relTable(f.rel);
@@ -691,7 +771,7 @@ function gotoTimeline(o) {
   if (o.q != null) { FS.q = String(o.q).toLowerCase(); const q = $("#fb-q"); if (q) q.value = o.q; }
   PENDING_COL = o;
   if (o.from != null) { FS.from = o.from; FS.to = o.to; }
-  FVER++; updateFbar(); BUS.emit("filter");
+  rawSearch(FS.q); FVER++; updateFbar(); BUS.emit("filter");
   show("timeline");
 }
 let PENDING_COL = null;
