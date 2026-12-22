@@ -49,6 +49,9 @@ pub struct Edge {
     pub inferred_only: bool,
     /// (ts, fid) of successful / neutral events, sorted
     pub ok_times: Vec<(i64, u32)>,
+    /// only saved settings name this target (a session in WinSCP, a server list ...): it was
+    /// meant to be reached from here, nothing shows that it was
+    pub saved_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,6 +166,23 @@ pub struct Analysis {
     pub rows: u64,
     pub min_ts: i64,
     pub max_ts: i64,
+    /// where the critical and high findings cluster: from, to, how many, of how many
+    pub peak: Option<(i64, i64, usize, usize)>,
+}
+
+/// Evidence such as a disk image covers months of ordinary administration; the serious
+/// findings usually fall in a few hours of it. `None` when they do not cluster.
+fn peak(fs: &[Finding]) -> Option<(i64, i64, usize, usize)> {
+    const GAP: i64 = 36 * 3_600_000_000;
+    const WEEK: i64 = 7 * 86_400_000_000;
+    let real = |f: &&Finding| f.ts != NO_TS && !f.tags.contains(&"file-time") && !f.tags.contains(&"untimed") && !f.tags.contains(&"saved");
+    let all: Vec<i64> = fs.iter().filter(real).filter(|f| f.sev >= SEV_MED).map(|f| f.ts).collect();
+    let span = all.iter().max()? - all.iter().min()?;
+    let mut v: Vec<(i64, u32)> = fs.iter().filter(real).filter(|f| f.sev >= SEV_HIGH).map(|f| (f.ts, if f.sev >= SEV_CRIT { 3 } else { 1 })).collect();
+    v.sort_unstable();
+    let best = v.chunk_by(|a, b| b.0 - a.0 <= GAP).max_by_key(|c| (c.iter().map(|x| x.1).sum::<u32>(), c[0].0))?;
+    let (a, b) = (best[0].0, best[best.len() - 1].0);
+    (span > WEEK && (b - a) < span / 4 && best.len() >= 3 && best.len() * 2 >= v.len()).then(|| (a, b, best.len(), fs.iter().filter(|f| f.sev >= SEV_HIGH).count()))
 }
 
 fn src_key(f: &Finding) -> String {
@@ -258,7 +278,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     let dup_records = (before - out.findings.len()) as u64;
     if dup_records > 0 {
         warnings.push(format!(
-            "{} findings came from event-log records that appear more than once in the input (plaso writes a record once per timestamp type, e.g. Creation Time and Content Modification Time; a record recovered from unused space can repeat a live one); each record is counted once",
+            "{} findings came from event-log records that appear more than once in the input (plaso writes a record once per timestamp type, e.g. Creation Time and Content Modification Time; a record recovered from unused space or kept in a shadow copy can repeat a live one); each record is counted once",
             dup_records
         ));
     }
@@ -313,6 +333,11 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         }
         if !f.dst_ip.is_empty() && !f.dst_host.is_empty() {
             add(&f.dst_ip, &f.dst_host);
+        }
+    }
+    for (ip, name) in &out.dns {
+        if !ip.is_empty() && !name.is_empty() && !is_ip(name) && !is_loopback(ip) {
+            *res_map.entry(ip.clone()).or_default().0.entry(name.clone()).or_insert(0) += 1;
         }
     }
     let mut resolutions: Vec<Resolution> = res_map.into_iter().map(|(ip, (names, refs))| Resolution { ip, names: names.into_iter().collect(), refs, how: "evidence" }).collect();
@@ -909,6 +934,19 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     }
     fs.extend(new_findings);
 
+    lap("before 6b. artifacts instead of logs");
+    // ---- 6b. RDP connections proven by other artifacts, and gaps in the logs themselves
+    let mut extra = crate::cor_art::rdp_out(&fs);
+    extra.extend(crate::cor_art::rdp_in(&fs, &sessions, &files));
+    extra.extend(crate::cor_art::log_gaps(&fs, &files, &out.os_install));
+    for mut f in extra {
+        f.id = fs.len() as u32;
+        fs.push(f);
+    }
+    for l in files.iter_mut().flat_map(|f| f.logs.iter_mut()) {
+        l.ids = Vec::new();
+    }
+
     lap("before 7. detail caps (deterministic: ea");
     // ---- 7. detail caps (deterministic: earliest kept; medium+ and referenced findings always kept)
     for s in &sessions {
@@ -1020,6 +1058,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
                 sev: 0,
                 inferred_only: true,
                 ok_times: Vec::new(),
+                saved_only: true,
             });
             edges.len() - 1
         });
@@ -1045,7 +1084,11 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
         if !f.inferred {
             e.inferred_only = false;
         }
-        if f.outcome != Outcome::Fail && f.ts != NO_TS && !f.lite {
+        let saved = f.tags.contains(&"saved");
+        if !saved {
+            e.saved_only = false;
+        }
+        if f.outcome != Outcome::Fail && f.ts != NO_TS && !f.lite && !saved && !f.tags.contains(&"untimed") {
             e.ok_times.push((f.ts, f.id));
         }
     }
@@ -1114,7 +1157,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     let mut has_in: BTreeSet<String> = BTreeSet::new();
     let mut has_out: BTreeSet<String> = BTreeSet::new();
     for e in &edges {
-        if e.n_ok + e.n_other > 0 && e.method != "Kerberos TGS" && e.method != "NTLM" {
+        if e.n_ok + e.n_other > 0 && !e.saved_only && e.method != "Kerberos TGS" && e.method != "NTLM" {
             has_out.insert(e.src.clone());
             has_in.insert(e.dst.clone());
         }
@@ -1230,7 +1273,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
 
     lap("before 11. first access");
     // ---- 11. first access
-    let remote_methods = ["RDP", "SSH", "VPN", "Network logon", "WinRM", "TeamViewer", "AnyDesk", "Interactive", "SMB", "PsExec", "WMI", "MSSQL", "VNC", "Telnet"];
+    let remote_methods = ["RDP", "SSH", "VPN", "Network logon", "WinRM", "TeamViewer", "AnyDesk", "UltraViewer", "RustDesk", "Interactive", "SMB", "PsExec", "WMI", "MSSQL", "VNC", "Telnet"];
     let mut first_access: Option<(u32, &'static str)> = None;
     if let Some(f) = fs.iter().filter(|f| !f.lite && f.dir == Dir::In && f.outcome == Outcome::Ok && is_external_ip(&f.src_ip) && remote_methods.contains(&f.method) && f.ts != NO_TS).min_by_key(|f| (f.ts, f.id)) {
         first_access = Some((f.id, "Earliest successful inbound access from a public IP address"));
@@ -1249,7 +1292,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
             continue;
         }
         let h = hosts.entry(f.host.clone()).or_insert_with(|| HostSum { name: f.host.clone(), first: NO_TS, last: NO_TS, ..Default::default() });
-        if f.ts != NO_TS {
+        if f.ts != NO_TS && !f.tags.contains(&"file-time") {
             h.first = min_ts(h.first, f.ts);
             h.last = max_ts(h.last, f.last_ts.max(f.ts));
         }
@@ -1356,6 +1399,7 @@ pub fn correlate(mut files: Vec<FileInfo>, mut out: Out, opts: &Options) -> Anal
     lap("summaries");
     Analysis {
         files,
+        peak: peak(&fs),
         findings: fs,
         sessions,
         edges,

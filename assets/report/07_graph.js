@@ -50,7 +50,7 @@ function methodStats() {
   for (const e of EDGES) { const x = m.get(e.m) || {n: 0, ev: 0}; x.n++; x.ev += e.ok + e.oth + e.fail; m.set(e.m, x); }
   return [...m].sort((a, b) => b[1].ev - a[1].ev);
 }
-const hopSub = h => h.ok ? `${num(h.e.ok + h.e.oth)} event${h.e.ok + h.e.oth === 1 ? "" : "s"}${h.e.fail ? ` · ${num(h.e.fail)} failed` : ""}${h.e.inf ? " · inferred" : ""}` : `${num(h.e.fail)} failed attempt${h.e.fail === 1 ? "" : "s"} only`;
+const hopSub = h => h.ok ? `${num(h.e.ok + h.e.oth)} event${h.e.ok + h.e.oth === 1 ? "" : "s"}${h.e.fail ? ` · ${num(h.e.fail)} failed` : ""}${h.e.cfg ? " · saved only" : h.e.inf ? " · inferred" : ""}` : `${num(h.e.fail)} failed attempt${h.e.fail === 1 ? "" : "s"} only`;
 function hopTip(h) {
   const e = h.e;
   return `<b>${esc(nodeLabel(e.s))} → ${esc(nodeLabel(e.t))}</b><br><span class="dot" style="background:${mColor(e.m)}"></span>${esc(e.m)} · ${esc(fmtTs(h.t))} ${esc(TZ.short())}<br>${esc(hopSub(h))}<br>${(e.users || []).slice(0, 4).map(u => esc(u[0]) + " ×" + num(u[1])).join("<br>")}${(e.users || []).length > 4 ? "<br>…" : ""}<br><span style="color:#94a3b8">Click for the evidence</span>`;

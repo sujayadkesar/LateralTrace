@@ -335,9 +335,9 @@ def _cell(data):
     return struct.pack("<i", -n) + data + b"\0" * (n - 4 - len(data))
 
 
-def write_hive(path, keys, written):
+def write_hive(path, keys, written, times=None):
     """keys: {"A\\B\\C": [(value name, REG type, bytes)]}; every parent is created.
-    written: FILETIME stored as each key's last-written time."""
+    written: FILETIME stored as each key's last-written time, times: {key: FILETIME} exceptions."""
     tree = {}
     for k in keys:
         node = tree
@@ -369,7 +369,7 @@ def write_hive(path, keys, written):
                     vks.append(alloc(b"vk" + struct.pack("<HII", len(vn), len(data), d) + struct.pack("<IHH", ty, 1, 0) + vn.encode("ascii")))
             vl = alloc(b"".join(struct.pack("<I", o) for o in vks))
         flags = 0x20 | (0x2C if parent is None else 0)
-        nk = (b"nk" + struct.pack("<HQII", flags, written, 0, parent if parent is not None else 0)
+        nk = (b"nk" + struct.pack("<HQII", flags, (times or {}).get(path_, written), 0, parent if parent is not None else 0)
               + struct.pack("<IIIIII", len(subs), 0, lf, 0xFFFFFFFF, len(own_values), vl)
               + struct.pack("<IIIIIII", 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0, 0, 0)
               + struct.pack("<HH", len(name), 0) + name.encode("ascii"))

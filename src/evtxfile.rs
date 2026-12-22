@@ -13,10 +13,10 @@
 //! carved and marked as recovered, like plaso does.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use crate::disk::{FileAt, Src};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const CHUNK_SIZE: usize = 65536;
 const FILE_HEADER_SIZE: u64 = 4096;
@@ -24,9 +24,10 @@ const RECORD_MAGIC: u32 = 0x0000_2a2a;
 const MAX_DEPTH: u32 = 12;
 const MAX_VALUES: usize = 4096;
 
-/// An open .evtx file: header checked, chunks read on demand.
+/// An open .evtx file: header checked, chunks read on demand (from several threads if need be).
+#[derive(Clone)]
 pub struct EvtxFile {
-    f: File,
+    f: Src,
     pub size: u64,
     pub chunks: u64,
     /// bytes of an incomplete chunk at the end of a truncated file
@@ -36,10 +37,15 @@ pub struct EvtxFile {
 
 impl EvtxFile {
     pub fn open(p: &Path) -> Result<EvtxFile, String> {
-        let mut f = File::open(p).map_err(|e| format!("cannot open: {}", e))?;
-        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+        EvtxFile::from_src(Arc::new(FileAt::open(p, Default::default())?))
+    }
+
+    pub fn from_src(f: Src) -> Result<EvtxFile, String> {
+        let size = f.len();
         let mut h = [0u8; 128];
-        f.read_exact(&mut h).map_err(|_| "file is shorter than an EVTX header".to_string())?;
+        if f.read_at(0, &mut h) < 128 {
+            return Err("file is shorter than an EVTX header".to_string());
+        }
         if &h[0..8] != b"ElfFile\0" {
             return Err("not an EVTX file (signature is not ElfFile)".into());
         }
@@ -53,19 +59,37 @@ impl EvtxFile {
     }
 
     /// Read the incomplete chunk at the end of a truncated file, padded with zeros.
-    pub fn read_partial(&mut self, buf: &mut Vec<u8>) -> Result<(), String> {
+    pub fn read_partial(&self, buf: &mut Vec<u8>) -> Result<(), String> {
         buf.clear();
         buf.resize(CHUNK_SIZE, 0);
-        self.f.seek(SeekFrom::Start(FILE_HEADER_SIZE + self.chunks * CHUNK_SIZE as u64)).map_err(|e| e.to_string())?;
         let n = (self.partial as usize).min(CHUNK_SIZE);
-        self.f.read_exact(&mut buf[..n]).map_err(|e| format!("incomplete chunk: {}", e))
+        if self.f.read_at(FILE_HEADER_SIZE + self.chunks * CHUNK_SIZE as u64, &mut buf[..n]) < n {
+            return Err("incomplete chunk: the file is shorter than expected".into());
+        }
+        Ok(())
     }
 
-    /// Read chunk `i` into `buf` (resized to 64 KiB).
-    pub fn read_chunk(&mut self, i: u64, buf: &mut Vec<u8>) -> Result<(), String> {
+    /// Read chunk `i` into `buf` (resized to 64 KiB). Unreadable parts are zero.
+    pub fn read_chunk(&self, i: u64, buf: &mut Vec<u8>) -> Result<(), String> {
+        buf.clear();
         buf.resize(CHUNK_SIZE, 0);
-        self.f.seek(SeekFrom::Start(FILE_HEADER_SIZE + i * CHUNK_SIZE as u64)).map_err(|e| e.to_string())?;
-        self.f.read_exact(buf).map_err(|e| format!("chunk {}: {}", i, e))
+        if self.f.read_at(FILE_HEADER_SIZE + i * CHUNK_SIZE as u64, buf) < CHUNK_SIZE {
+            return Err(format!("chunk {}: the file is shorter than expected", i));
+        }
+        Ok(())
+    }
+}
+
+impl EvtxFile {
+    /// What identifies a chunk's content: record numbers, sizes and checksums of its header.
+    pub fn chunk_key(&self, i: u64) -> Option<[u8; 120]> {
+        let mut h = [0u8; 128];
+        if self.f.read_at(FILE_HEADER_SIZE + i * CHUNK_SIZE as u64, &mut h) < 128 || &h[..8] != b"ElfChnk\0" {
+            return None;
+        }
+        let mut k = [0u8; 120];
+        k.copy_from_slice(&h[8..]);
+        Some(k)
     }
 }
 

@@ -164,7 +164,7 @@ function expScope(o) {
   for (const f of L) {
     st.sc[f.s]++;
     if (f.s >= 1) for (const t of f.m || []) { st.tech.add(t); ((D.mitre[t] || ["", ""])[1] || "").split(/\s*,\s*/).forEach(x => x && st.tac.add(x)); }
-    if (f.s >= 2 && okTs(f.t)) { st.a = Math.min(st.a, f.t); st.b = Math.max(st.b, okTs(f.t2) ? f.t2 : f.t); }
+    if (f.s >= 2 && actTs(f)) { st.a = Math.min(st.a, f.t); st.b = Math.max(st.b, okTs(f.t2) ? f.t2 : f.t); }
   }
   if (st.a === Infinity) for (const f of L) if (okTs(f.t)) { st.a = Math.min(st.a, f.t); st.b = Math.max(st.b, f.t); }
   lm.forEach(e => { const x = st.methods[e.m] = st.methods[e.m] || {n: 0, ev: 0}; x.n++; x.ev += e.ok + e.oth; });
@@ -221,14 +221,14 @@ function expBuild(o) {
   // evidence item (numbered in "Scope and evidence") plus row, or line for line-based formats,
   // or "<log> record <id>" for event logs read natively
   const loc = f => { if (!f.ev) return ""; const fi = FILES[f.ev.f];
-    if (fi && fi.logs) { const lg = evLog(fi, f.ev.line); return `E${f.ev.f + 1}` + (lg ? ` ${lg}` : "") + (f.ev.row ? ` record ${f.ev.row}` : ""); }
+    if (isNat(fi)) { const lg = evPos(fi, f.ev.row, f.ev.line); return `E${f.ev.f + 1}` + (lg ? ` ${lg}` : ""); }
     return `E${f.ev.f + 1}` + (f.ev.row ? ` row ${num(f.ev.row)}` : f.ev.line ? ` line ${num(f.ev.line)}` : ""); };
   const toc = [];
   let secN = 0, body = "";
   const open = (id, title, appendix) => { const n = appendix ? "" : String(++secN); toc.push([id, n, title]); return `<section id="s-${id}"><h1>${n ? `<span class="n">${n}</span>` : ""}${esc(title)}</h1>`; };
   const has = k => o.secs.has(k);
   const tzl = esc(TZ.label());
-  const headline = lm.length ? `Lateral movement across ${plural(st.reached.size, "host")}${st.a !== Infinity && st.b > st.a ? (st.b - st.a > 60 * 864e8 ? " over " : " in ") + spanText(st.b - st.a) : ""}` : (L.length ? "Remote access review" : "No lateral movement found");
+  const headText = headline(st, lm, L, L.length === F.length ? D.peak : null);
 
   /* figures, numbered in order of appearance */
   let figN = 0;
@@ -264,7 +264,7 @@ function expBuild(o) {
     row("Exit routes and outbound access", ex.length ? `${plural(ex.length, "outbound event")} towards public addresses, tunnels or transfer tools, from ${esc([...new Set(ex.map(f => f.h))].slice(0, 4).join(", "))}` : "", refsOf(ex));
     const lastM = L.filter(f => f.s >= 2 && okTs(f.t)).pop();
     row("Last significant activity", lastM ? `${esc(lastM.n)} on <b>${esc(lastM.h)}</b>, <span class="ts">${T(lastM.t)}</span>` : "", lastM ? R(lastM.i) : "");
-    body += open("exec", "Executive summary") + `<p class="lead"><b>${esc(headline)}.</b> ${strip(heroLead(st))}</p>` +
+    body += open("exec", "Executive summary") + `<p class="lead"><b>${esc(headText)}.</b> ${strip(heroLead(st))}</p>` +
       `<div class="kpis">${[
         [num(st.reached.size), "hosts reached by lateral movement"], [num(lm.length), "distinct source → target paths"], [num(st.accts.length), "accounts used remotely"],
         [num(st.sc[4]), "critical findings"], [num(st.sc[3]), "high findings"], [num(st.tech.size), "ATT&CK techniques"],
@@ -283,10 +283,14 @@ function expBuild(o) {
     body += open("scope", "Scope and evidence") +
       `<p>The analysis covers ${srcCount()} with ${num(META.rows)} events in total, recorded between <b>${T(META.min, "dthm")}</b> and <b>${T(META.max, "dthm")}</b> (${tzl}). Hosts that have no evidence item of their own appear only through the evidence of other hosts.</p>` +
       `<h2>Evidence items</h2>` + tbl(["#", "File", "Format", "Host", "Events", "Size", "First event", "Last event", "Parse errors"],
-        FILES.map((fi, i) => tr([`E${i + 1}`, `<b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="path">${esc(fi.path)}</div>`, esc(fi.format), esc(fi.host) + (fi.host_source ? `<div class="muted small">${esc(fi.host_source)}</div>` : ""), num(fi.rows), fmtKB(fi.size || 0), T(fi.min, "dthm"), T(fi.max, "dthm"), fi.errors ? `<span class="bad">${num(fi.errors)}</span>` : "0"])), "small") +
+        FILES.map((fi, i) => tr([`E${i + 1}`, `<b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="path">${esc(fi.path)}</div>`, esc(fi.format), esc(fi.host) + (fi.host_source ? `<div class="muted small">${esc(fi.host_source)}</div>` : ""), num(fi.rows), human(fi.size || 0), T(fi.min, "dthm"), T(fi.max, "dthm"), fi.errors ? `<span class="bad">${num(fi.errors)}</span>` : "0"])), "small") +
+      FILES.map((fi, i) => (fi.facts || []).length ? `<h3>E${i + 1}: details of the image</h3>` + tbl(["Property", "Value"], fi.facts.map(x => tr([esc(x[0]), `<span class="path">${esc(x[1])}</span>`])), "narrow") : "").join("") +
+      FILES.map((fi, i) => { const a = (fi.arts || []).filter(x => x[1]), none = (fi.arts || []).filter(x => !x[1]).map(x => x[0]);
+        return a.length ? `<h3>E${i + 1}: artifacts read</h3>` + tbl(["Artifact", "Files", "Records", "Unreadable", "Earliest", "Latest"], a.map(x => tr([esc(x[0]), num(x[1]), num(x[3]), x[4] ? `<span class="bad">${num(x[4])}</span>` : "0", x[5] ? T(x[5], "dthm") : "", x[6] ? T(x[6], "dthm") : ""])), "small") +
+          (none.length ? `<p class="small muted">Looked for and not found: ${esc(none.join("; "))}.</p>` : "") : ""; }).join("") +
       ((D.net || []).length ? `<h2>Host network configuration</h2><p>Read from each host's own registry (Tcpip\\Parameters\\Interfaces). Events from a host's own address are local activity; connections from a default gateway may hide the real source behind NAT.</p>` +
         tbl(["Address", "Host", "Role"], D.net.map(n => tr([`<span class="mono">${esc(n.ip)}</span>`, esc(n.host), n.kind === "gateway" ? "default gateway" : "own address"])), "narrow") : "") +
-      `<h2>Time reference</h2><p>All times in this report are shown in <b>${tzl}</b>. ${srcKinds().pl ? "plaso stores every timestamp in UTC" + (srcKinds().nat ? ", and event logs" : "") : "Event logs"}${srcKinds().nat ? " record each event\u2019s time as a Windows FILETIME in UTC" : ""}; LateralTrace converts it for display only, so the evidence values are unchanged. Appendix B gives, for every finding cited, its ${srcWhere()}.</p>` +
+      `<h2>Time reference</h2><p>All times in this report are shown in <b>${tzl}</b>. ${srcTime()}. LateralTrace converts times for display only, so the evidence values are unchanged. Appendix B gives, for every finding cited, its ${srcWhere()}.</p>` +
       ((D.tz || []).length ? `<p>The hosts' own time zone settings, read from their registry, are listed below. Windows records event times in UTC whatever this setting is, so events from hosts in different zones are compared on one time line.</p>` +
         tbl(["Host", "Windows time zone", "Standard offset", "Read from"], D.tz.map(z => tr([`<b>${esc(z[0])}</b>`, esc(z[1]), `<span class="mono">${esc(z[2])}</span>`, esc(z[3])])), "narrow") : "") + `</section>`;
   }
@@ -295,7 +299,7 @@ function expBuild(o) {
   if (has("method")) {
     const hows = {}; (D.res || []).forEach(r => hows[r.how || "evidence"] = (hows[r.how || "evidence"] || 0) + 1);
     body += open("method", "Methodology") +
-      `<p>The evidence was processed with <b>${esc(META.tool || "LateralTrace")} ${esc(META.version || "")}</b> on ${T(META.generated, "dthm")} (${tzl}) in ${(+META.elapsed || 0).toFixed(1)} s. LateralTrace reads plaso output (dynamic CSV, l2tcsv, json_line and .plaso storage) and Windows event logs (.evtx) directly, and applies ${num((D.rules || []).length)} documented detection rules for remote access and lateral movement on Windows and Linux.${srcKinds().nat ? " Event logs were read with its built-in EVTX reader, which renders each record as Windows\u2019 own event log API does; records still intact in unused space of a log (left by clearing or overwriting) are recovered and marked as recovered." : ""}</p>` +
+      `<p>The evidence was processed with <b>${esc(META.tool || "LateralTrace")} ${esc(META.version || "")}</b> on ${T(META.generated, "dthm")} (${tzl}) in ${(+META.elapsed || 0).toFixed(1)} s. LateralTrace reads plaso output (dynamic CSV, l2tcsv, json_line and .plaso storage), disk images, collected artifact files and Windows event logs (.evtx) directly, and applies ${num((D.rules || []).length)} documented detection rules for remote access and lateral movement on Windows and Linux.${srcKinds().img ? " Disk images were read with its built-in image and NTFS readers, including volume shadow copies, without mounting them; the images were opened for reading only." : ""}${srcKinds().img || srcKinds().col ? " Registry hives were read together with their transaction logs." : ""}${srcKinds().logs ? " Event logs were read with its built-in EVTX reader, which renders each record as Windows\u2019 own event log API does; records still intact in unused space of a log (left by clearing or overwriting) are recovered and marked as recovered." : ""}</p>` +
       `<ol class="steps">
         <li><b>Detection.</b> Each event-log record, registry value, prefetch entry, log line and shell-history entry is matched against the rules (Appendix A). Every match keeps where it was found (${srcWhere()}) and its original fields.</li>
         <li><b>Normalisation.</b> Host names, accounts (DOMAIN\\user, UPN) and addresses are normalised; machine-account logons (${num(META.machine_logons)}) are counted but not reported as lateral movement.${META.dup_records ? ` ${num(META.dup_records)} findings from event-log records that appear more than once in the input were counted once.` : ""}</li>
@@ -328,7 +332,7 @@ function expBuild(o) {
         const raw = (pick.length ? pick : raw0).slice(0, 5);
         return `<div class="fcard"><div class="fh">${sev(f.s)}<b>${R(f.i)} ${esc(f.n)}</b></div><dl>${kv.filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${x[1]}</dd>`).join("")}</dl>` +
           (f.why && f.why.length ? `<div class="why"><b>Why it matters:</b> ${f.why.map(w => esc(tsTok(w))).join(" · ")}</div>` : "") +
-          (raw.length ? `<details open><summary>${(FILES[(f.ev || {}).f] || {}).logs ? "Original event fields" : "Original plaso fields"}</summary><table class="raw">${raw.map(r => `<tr><th>${esc(r[0])}</th><td>${esc(String(r[1]).slice(0, 500))}${String(r[1]).length > 500 ? "…" : ""}</td></tr>`).join("")}</table></details>` : "") + `</div>`;
+          (raw.length ? `<details open><summary>${isNat(FILES[(f.ev || {}).f]) ? "Original fields" : "Original plaso fields"}</summary><table class="raw">${raw.map(r => `<tr><th>${esc(r[0])}</th><td>${esc(String(r[1]).slice(0, 500))}${String(r[1]).length > 500 ? "…" : ""}</td></tr>`).join("")}</table></details>` : "") + `</div>`;
       }).join("") + `</section>`;
   }
 
@@ -491,7 +495,7 @@ function expBuild(o) {
   const gen = Date.now() * 1000;
   const ref = `LT-${fileSafe(o.caseRef || CASE).toUpperCase().slice(0, 24)}-${fmtTs(gen, "date").replace(/-/g, "")}`;
   const cover = `<div class="cover"><div class="cls">${esc(o.cls)}</div><div class="brand">${logo}<div><b>LateralTrace</b><span>Lateral movement analysis</span></div></div>
-    <div class="ctitle"><div class="kick">Digital forensics &amp; incident response</div><h1>${esc(o.title)}</h1><p>${esc(headline)}</p></div>
+    <div class="ctitle"><div class="kick">Digital forensics &amp; incident response</div><h1>${esc(o.title)}</h1><p>${esc(headText)}</p></div>
     <table class="cmeta"><tr><th>Case / reference</th><td>${esc(o.caseRef || "–")}</td></tr><tr><th>Report reference</th><td class="mono">${esc(ref)}</td></tr><tr><th>Prepared by</th><td>${esc(o.author || "–")}</td></tr>${o.org ? `<tr><th>Organisation</th><td>${esc(o.org)}</td></tr>` : ""}
       <tr><th>Report date</th><td>${T(gen, "dmy")}</td></tr><tr><th>Evidence period</th><td>${T(META.min, "dmy")} – ${T(META.max, "dmy")}</td></tr><tr><th>Time zone</th><td>${tzl}</td></tr>${limited ? `<tr><th>Scope</th><td>${esc(scopeText(o))}</td></tr>` : ""}<tr><th>Classification</th><td><b>${esc(o.cls)}</b></td></tr></table>
     <div class="cfoot">Generated with ${esc(META.tool || "LateralTrace")} ${esc(META.version || "")} from ${esc(srcNoun())}. Distribution is limited to the recipients named by the case owner.</div></div>`;
@@ -511,7 +515,7 @@ async function expXlsx(o, progress) {
   const z = TZ.short(), tsx = t => okTs(t) ? fmtTs(t, "full").replace(/ \S+$/, "") : "", utc = t => okTs(t) ? new Date(Math.floor(t / 1000)).toISOString().replace("T", " ").replace("Z", "") : "";
   const S = s => ({v: SEVN[s], s: 3 + s});
   const fpath = i => (FILES[i] || {}).path || "";
-  const evLoc = ev => { const fi = FILES[ev.f] || {}; return fi.logs ? [evLog(fi, ev.line) || "", ev.row || "", ""] : ["", ev.row || "", ev.line || ""]; };
+  const evLoc = ev => { const fi = FILES[ev.f] || {}; return isNat(fi) ? [evLog(fi, ev.line) || "", ev.row || "", ""] : ["", ev.row || "", ev.line || ""]; };
   const sum = [
     [{v: o.title, s: 9}, ""], ["", ""],
     ["Case / reference", o.caseRef || CASE || ""], ["Prepared by", o.author || ""], ["Organisation", o.org || ""], ["Classification", o.cls || ""],
@@ -522,7 +526,7 @@ async function expXlsx(o, progress) {
     ["Tool", `${META.tool || "LateralTrace"} ${META.version || ""}`], ["Command line", META.command || ""], ["", ""],
     [{v: "Sheets", s: 8}, ""], ["Findings", "Every finding in scope with its evidence location (file, log, record or row)"], ["Raw event fields", "The original event fields of each finding of the timeline severity or higher, one field per row"],
     ["Paths", "Source → target access paths"], ["Chains", "Time-ordered pivot chains, hop by hop"], ["Hosts", "Hosts in scope"], ["Accounts", "Accounts in scope"], ["Addresses", "IP addresses in findings of medium severity or higher"],
-    ["ATT&CK", "Techniques and where they were seen"], ["Evidence", "Evidence items (E1, E2 …)"], ["Rules", "Detection rules that fired"]
+    ["ATT&CK", "Techniques and where they were seen"], ["Evidence", "Evidence items (E1, E2 …)"], ...(FILES.some(f => f.arts) ? [["Artifacts", "What was looked for in each disk image or collected folder, and what was found"], ["Image details", "Acquisition details and layout of each disk image"]] : []), ["Rules", "Detection rules that fired"]
   ];
   function* findings() {
     for (const f of L) {
@@ -551,7 +555,7 @@ async function expXlsx(o, progress) {
     {name: "Summary", cols: [[o.title, 34], ["", 100]], rows: sum.slice(1), head: false, headStyle: 9, freeze: false, filter: false, grid: false},
     {name: "Findings", cols: [["Ref", 8], [T, 22], ["Time (UTC)", 22], ["Last time", 20], ["Severity", 11], ["Category", 18], ["Rule", 16], ["Finding", 44], ["Host", 18], ["Direction", 11], ["Source IP", 15], ["Source host", 18], ["Destination IP", 15], ["Destination host", 18],
       ["Account", 24], ["Logon type", 8], ["Logon ID", 12], ["Method", 14], ["Outcome", 10], ["Status", 14], ["Authentication", 14], ["Process", 36], ["Command line", 50], ["Target", 24], ["Detail", 40],
-      ["Why it matters", 40], ["ATT&CK", 14], ["Tags", 14], ["Count", 7], ["Inferred", 8], ["Evidence item", 9], ["Evidence file", 50], ["Event log", 30], ["Record / row", 12], ["Line", 9], ["Log source", 40], ["Artifact", 24], ["Parser", 16], ["Timestamp meaning", 22]], rows: findings()},
+      ["Why it matters", 40], ["ATT&CK", 14], ["Tags", 14], ["Count", 7], ["Inferred", 8], ["Evidence item", 9], ["Evidence file", 50], ["Event log / artifact file", 40], ["Record / entry / row", 12], ["Line", 9], ["Log source", 40], ["Artifact", 24], ["Parser", 16], ["Timestamp meaning", 22]], rows: findings()},
     {name: "Raw event fields", cols: [["Ref", 8], [T, 22], ["Finding", 40], ["Field", 22], ["Value", 100]], rows: raws()},
     {name: "Paths", cols: [["Source", 22], ["Target", 22], ["Method", 16], ["Successful", 10], ["Failed", 9], ["Other", 8], ["Accounts", 40], [`First (${z})`, 18], [`Last (${z})`, 18], ["Highest severity", 12], ["Inferred", 9], ["Lateral movement", 10], ["Example ref", 10]],
       rows: E.slice().sort((a, b) => a.first - b.first).map(e => [nodeLabel(e.s), nodeLabel(e.t), e.m, e.ok + e.oth, e.fail, e.oth, top(e.users, 8), tsx(e.first), tsx(e.last), S(e.sev || 0), e.inf ? "yes" : "", lmEdge(e) ? "yes" : "", (e.f || [])[0] || ""])},
@@ -568,9 +572,12 @@ async function expXlsx(o, progress) {
       rows: [...tq.values()].sort((a, b) => a.t.localeCompare(b.t)).map(x => [((D.mitre[x.t] || ["", ""])[1]) || "Other", x.t, (D.mitre[x.t] || [x.t])[0], x.n, [...x.hosts].slice(0, 8).join(", "), tsx(x.a), x.ref])},
     {name: "Evidence", cols: [["Item", 7], ["File", 34], ["Path", 70], ["Format", 30], ["Host", 18], ["Events", 11], ["Bytes", 13], [`First event (${z})`, 18], [`Last event (${z})`, 18], ["Parse errors", 10]],
       rows: FILES.map((fi, i) => ["E" + (i + 1), fi.path.split(/[\\/]/).pop(), fi.path, fi.format, fi.host, fi.rows || 0, fi.size || 0, tsx(fi.min), tsx(fi.max), fi.errors || 0])},
+    {name: "Artifacts", cols: [["Item", 7], ["Host", 18], ["Artifact", 52], ["Files", 9], ["Bytes", 14], ["Records", 11], ["Unreadable files", 10], [`Earliest (${z})`, 18], [`Latest (${z})`, 18], ["Remarks", 90]],
+      rows: FILES.flatMap((fi, i) => (fi.arts || []).map(x => ["E" + (i + 1), fi.host, x[0], x[1], x[2], x[3], x[4], x[5] ? tsx(x[5]) : "", x[6] ? tsx(x[6]) : "", {v: (x[7] || []).join("\n"), s: 2}]))},
+    {name: "Image details", cols: [["Item", 7], ["Host", 18], ["Property", 30], ["Value", 100]], rows: FILES.flatMap((fi, i) => (fi.facts || []).map(x => ["E" + (i + 1), fi.host, x[0], {v: x[1], s: 2}]))},
     {name: "Rules", cols: [["Rule", 18], ["Title", 40], ["Logic", 100], ["Findings", 9]],
       rows: [...rc].sort((a, b) => a[0].localeCompare(b[0])).map(([r, n]) => { const x = RULE[r] || {}; return [r, x.title || "", {v: x.logic || "", s: 2}, n]; })}
-  ];
+  ].filter(x => !["Artifacts", "Image details"].includes(x.name) || x.rows.length);
   return xlsxBuild(sheets, progress);
 }
 const EXP_CSS = `

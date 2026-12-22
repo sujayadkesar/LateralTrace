@@ -194,7 +194,7 @@ function figMap(lm, opt) {
   const shown = keep.size - aggN.size;
   const note = allN.size > shown ? `<span class="muted">${shown} of ${allN.size} hosts drawn individually (the most significant paths); the paths table lists all of them</span>` : "";
   return `<svg class="fig map" viewBox="0 0 ${W} ${Math.ceil(Math.max(H - 50, maxY + 6))}" width="100%" role="img" aria-label="Propagation map"><defs>${markers}</defs>${paths}${nodes}${labels}</svg>` +
-    `<div class="legend">${meths.map(m => `<span><i style="background:${mColor(m)}"></i>${esc(m)}</span>`).join("")}${[...pairs.values()].some(g => g.slice(0, 3).some(e => e.inf)) ? `<span><i style="background:repeating-linear-gradient(90deg,#64748b 0 5px,transparent 5px 9px)"></i>inferred</span>` : ""}${note}</div>`;
+    `<div class="legend">${meths.map(m => `<span><i style="background:${mColor(m)}"></i>${esc(m)}</span>`).join("")}${[...pairs.values()].some(g => g.slice(0, 3).some(e => e.inf)) ? `<span><i style="background:repeating-linear-gradient(90deg,#64748b 0 5px,transparent 5px 9px)"></i>inferred or saved only</span>` : ""}${note}</div>`;
 }
 
 /* host activity lanes: one row per host, significant findings over time, arrivals marked */

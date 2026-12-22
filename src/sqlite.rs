@@ -3,9 +3,10 @@
 //! rowid tables (interior/leaf table b-tree pages with overflow chains).
 //! Format reference: https://www.sqlite.org/fileformat2.html
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use crate::disk::{read_vec, FileAt, Src};
+use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum Val {
@@ -40,7 +41,7 @@ impl Val {
 }
 
 pub struct Db {
-    f: std::cell::RefCell<File>,
+    f: Src,
     page_size: usize,
     usable: usize,
     npages: u64,
@@ -80,10 +81,12 @@ fn varint(b: &[u8]) -> (i64, usize) {
 
 impl Db {
     pub fn open(path: &Path) -> io::Result<Db> {
-        let mut f = File::open(path)?;
-        let mut hdr = [0u8; 100];
-        f.read_exact(&mut hdr)?;
-        if &hdr[0..16] != b"SQLite format 3\0" {
+        Db::from_src(Arc::new(FileAt::open(path, Default::default()).map_err(|e| io::Error::other(e))?))
+    }
+
+    pub fn from_src(f: Src) -> io::Result<Db> {
+        let hdr = read_vec(&*f, 0, 100);
+        if hdr.len() < 100 || &hdr[0..16] != b"SQLite format 3\0" {
             return Err(bad("not a SQLite 3 database"));
         }
         let ps = u16::from_be_bytes([hdr[16], hdr[17]]) as usize;
@@ -96,18 +99,19 @@ impl Db {
         if enc > 1 {
             return Err(bad("only UTF-8 SQLite databases are supported"));
         }
-        let len = f.seek(SeekFrom::End(0))?;
-        Ok(Db { f: std::cell::RefCell::new(f), page_size, usable: page_size - reserved, npages: len / page_size as u64 })
+        let len = f.len();
+        Ok(Db { f, page_size, usable: page_size - reserved, npages: len / page_size as u64 })
     }
 
     fn page(&self, n: u32) -> io::Result<Vec<u8>> {
         if n == 0 || n as u64 > self.npages {
             return Err(bad("page number out of range"));
         }
-        let mut buf = vec![0u8; self.page_size];
-        let mut f = self.f.borrow_mut();
-        f.seek(SeekFrom::Start((n as u64 - 1) * self.page_size as u64))?;
-        f.read_exact(&mut buf)?;
+        let mark = crate::disk::damage_mark();
+        let buf = read_vec(&*self.f, (n as u64 - 1) * self.page_size as u64, self.page_size);
+        if buf.len() < self.page_size || crate::disk::damage_mark() != mark {
+            return Err(bad("a page could not be read"));
+        }
         Ok(buf)
     }
 

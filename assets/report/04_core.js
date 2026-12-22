@@ -245,10 +245,10 @@ const LINUX = new Set();
 for (const f of F) if (f.h && f.ev && /syslog|utmp|wtmp|bash|selinux|dpkg|apt_history|journal|linux/i.test(f.ev.par || "")) LINUX.add(f.h);
 
 /* ============================================================== method + node visuals */
-const MCOL = {"RDP": "#e11d48", "SMB": "#2563eb", "PsExec": "#ea580c", "WinRM": "#9333ea", "WMI": "#ca8a04", "SSH": "#059669", "Network logon": "#64748b", "Explicit credentials": "#db2777", "Scheduled task": "#d97706", "Service (SCM)": "#0891b2", "Kerberos TGS": "#475569", "NTLM": "#78716c", "TeamViewer": "#0284c7", "AnyDesk": "#dc2626", "ScreenConnect": "#7c3aed", "VPN": "#65a30d", "DCOM": "#c2410c", "Remote registry": "#4d7c0f", "Interactive": "#94a3b8", "MSSQL": "#a16207", "Impacket": "#be123c", "VNC": "#0d9488", "Telnet": "#737373", "RPC": "#57534e"};
+const MCOL = {"RDP": "#e11d48", "SMB": "#2563eb", "PsExec": "#ea580c", "WinRM": "#9333ea", "WMI": "#ca8a04", "SSH": "#059669", "Network logon": "#64748b", "Explicit credentials": "#db2777", "Scheduled task": "#d97706", "Service (SCM)": "#0891b2", "Kerberos TGS": "#475569", "NTLM": "#78716c", "TeamViewer": "#0284c7", "AnyDesk": "#dc2626", "UltraViewer": "#0369a1", "RustDesk": "#b45309", "ScreenConnect": "#7c3aed", "VPN": "#65a30d", "DCOM": "#c2410c", "Remote registry": "#4d7c0f", "Interactive": "#94a3b8", "MSSQL": "#a16207", "Impacket": "#be123c", "VNC": "#0d9488", "Telnet": "#737373", "RPC": "#57534e"};
 const XCOL = ["#0ea5e9", "#d946ef", "#14b8a6", "#f43f5e", "#84cc16", "#6366f1", "#f59e0b", "#06b6d4"];
 function mColor(m) { if (!MCOL[m]) MCOL[m] = XCOL[Object.keys(MCOL).length % XCOL.length]; return MCOL[m]; }
-const MICON = {"RDP": "host", "SSH": "term", "SMB": "db", "PsExec": "term", "WinRM": "term", "WMI": "grid", "Network logon": "key", "Explicit credentials": "key", "Scheduled task": "clock", "Service (SCM)": "server", "Kerberos TGS": "key", "NTLM": "key", "TeamViewer": "link", "AnyDesk": "link", "ScreenConnect": "link", "VPN": "shield", "DCOM": "grid", "Remote registry": "db", "Impacket": "term"};
+const MICON = {"RDP": "host", "SSH": "term", "SMB": "db", "PsExec": "term", "WinRM": "term", "WMI": "grid", "Network logon": "key", "Explicit credentials": "key", "Scheduled task": "clock", "Service (SCM)": "server", "Kerberos TGS": "key", "NTLM": "key", "TeamViewer": "link", "AnyDesk": "link", "UltraViewer": "link", "RustDesk": "link", "ScreenConnect": "link", "VPN": "shield", "DCOM": "grid", "Remote registry": "db", "Impacket": "term"};
 const GENERIC = new Set(["Network logon", "Explicit credentials", "Service (SCM)", "Kerberos TGS", "NTLM"]);
 const RE_SRV = /(^|[-_.])(dc|ad|srv|sv|fs|file|sql|db|app|web|exch|mail|sp|jump|jmp|bastion|vcenter|esx|backup|bkp|ca|adfs|print)\d*([-_.]|$)|server|^dc\d|^fs\d|^sql|^app|^srv|^jump/i;
 const RE_WS = /(^|[-_.])(ws|wks|wk|desktop|laptop|lt|nb|pc|client|win1\d)\d*([-_.]|$)|^desktop-|^laptop-|^ws\d|^wks/i;
@@ -412,6 +412,7 @@ function openCalendar(anchor, opts) {
   let vy = d0.getUTCFullYear(), vm = d0.getUTCMonth();
   const imp = F.filter(f => f.s >= 2 && okTs(f.t)).map(f => f.t);
   const pre = [["All dates", null]];
+  if (D.peak) pre.push(["Peak of critical and high findings", [D.peak[0], D.peak[1]]]);
   if (imp.length) pre.push(["Attack window (medium+ findings)", [Math.min(...imp), Math.max(...imp)]]);
   if (D.first && byId.get(D.first.id)) { const t = byId.get(D.first.id).t; pre.push(["Day of first access", [t, t]]); }
   pre.push(["Last day with activity", [kmax * 864e5 * 1000, kmax * 864e5 * 1000], true]);
@@ -627,27 +628,54 @@ const COLS = {
   rule: {id: "rule", label: "Rule", w: 150, get: f => f.r},
   file: {id: "file", label: "Evidence", w: 230, get: f => evRef(f)}
 };
-/* Where a piece of evidence sits. Native event-log inputs (a folder of .evtx files, fi.logs set)
-   carry row = EventRecordID and line = the log's position in fi.logs: "Security.evtx record 4711". */
-function evLog(fi, line) { return fi && fi.logs && line ? (fi.logs[line - 1] || [])[0] || "" : ""; }
+/* Where a piece of evidence sits. Inputs read natively have fi.kind: "evtx" (a folder of .evtx
+   files), "image" (a disk image) or "files" (collected artifact files). Their evidence carries
+   line = the log's position in fi.logs with row = EventRecordID ("Security.evtx record 4711"),
+   or, above the number of logs, the file's position in fi.paths with row = the entry in it. */
+function isNat(fi) { return !!(fi && (fi.kind || fi.logs)); }
+function evIsLog(fi, line) { return isNat(fi) && line > 0 && line <= (fi.logs || []).length; }
+function evLog(fi, line) {
+  if (!isNat(fi) || !line) return "";
+  const n = (fi.logs || []).length;
+  return line <= n ? fi.logs[line - 1][0] || "" : (fi.paths || [])[line - n - 1] || "";
+}
 function evPos(fi, row, line, sep) {
   sep = sep || " · ";
-  if (fi && fi.logs) { const lg = evLog(fi, line); return (lg ? lg + " " : "") + (row ? "record " + row : ""); }
+  if (isNat(fi)) { const lg = evLog(fi, line); return (lg ? lg + " " : "") + (row ? (evIsLog(fi, line) ? "record " : "entry ") + row : ""); }
   return [row ? "row " + row : "", line ? "line " + line : ""].filter(Boolean).join(sep);
 }
-/* What the analysis read: plaso output, Windows event logs read natively (fi.logs set), or both.
-   Report text that describes the evidence uses these, so it is right for either kind of input. */
-function srcKinds() { const nat = FILES.filter(fi => fi.logs).length; return {nat, pl: FILES.length - nat}; }
-function srcNoun() { const k = srcKinds(); return k.nat && k.pl ? "plaso timelines and Windows event logs" : k.nat ? "Windows event logs" : "plaso timelines"; }
-function srcWhere() { const k = srcKinds(); return k.nat && k.pl ? "source file and row, or event log and record number" : k.nat ? "event log and record number" : "source file and row"; }
-function srcCount() {
-  const k = srcKinds(), logs = FILES.reduce((a, fi) => a + (fi.logs ? fi.logs.length : 0), 0);
-  return [k.pl ? plural(k.pl, "plaso timeline file") : "", k.nat ? `${plural(k.nat, "folder")} of Windows event logs (${plural(logs, "log")})` : ""].filter(Boolean).join(" and ");
+/* Is the finding's time that of an action? A ShimCache entry carries the program file's own
+   modification time, which can be years older: it must not stretch the attack window. */
+function actTs(f) { return okTs(f.t) && !(f.tags || []).includes("file-time"); }
+/* What the analysis read: plaso output, disk images, collected files, event logs, or a mix.
+   Report text that describes the evidence uses these, so it is right for every kind of input. */
+function srcKinds() {
+  const n = k => FILES.filter(fi => (fi.kind || (fi.logs ? "evtx" : "")) === k).length;
+  return {pl: n(""), evtx: n("evtx"), img: n("image"), col: n("files"), nat: FILES.filter(isNat).length, logs: FILES.filter(fi => fi.logs && fi.logs.length).length};
 }
+function listAnd(a, w) { a = a.filter(Boolean); return a.length > 1 ? a.slice(0, -1).join(", ") + ` ${w || "and"} ` + a[a.length - 1] : a[0] || ""; }
+function srcNoun() { const k = srcKinds(); return listAnd([k.pl && "plaso timelines", k.img && "disk images", k.col && "collected files", k.evtx && "Windows event logs"]); }
+function srcWhere() { const k = srcKinds(); return listAnd([k.pl && "source file and row", k.logs && "event log and record number", (k.img || k.col) && "artifact file and entry"], "or"); }
+function srcCount() {
+  const k = srcKinds(), logs = kinds => FILES.reduce((a, fi) => a + (kinds.includes(fi.kind || "evtx") && fi.logs ? fi.logs.length : 0), 0);
+  const inner = ks => FILES.reduce((a, fi) => a + (fi.kind === ks ? (fi.arts || []).reduce((n, x) => n + x[1], 0) : 0), 0);
+  return listAnd([k.pl && plural(k.pl, "plaso timeline file"),
+    k.img && `${plural(k.img, "disk image")} (${num(inner("image"))} artifact files read from ${k.img > 1 ? "them" : "it"})`,
+    k.col && `${plural(k.col, "set")} of collected files (${num(inner("files"))} artifact files)`,
+    k.evtx && `${plural(k.evtx, "folder")} of Windows event logs (${plural(logs(["evtx"]), "log")})`]);
+}
+function srcTime() {
+  const k = srcKinds(), a = [k.pl && "plaso stores every timestamp in UTC", k.logs && "event logs record each event\u2019s time as a Windows FILETIME in UTC",
+    (k.img || k.col) && "registry keys, prefetch, SRUM and NTFS keep UTC times as well, and program logs that write local time are converted with the computer\u2019s own time zone setting"];
+  const s = a.filter(Boolean).join("; ");
+  return s.startsWith("plaso") ? s : s.charAt(0).toUpperCase() + s.slice(1);
+}
+/* what an edge rests on, when it is less than an observed connection */
+const infWord = e => e.cfg ? "saved connection, no proof of use" : e.inf ? "inferred" : "";
 function evRef(f) {
   if (!f.ev) return "";
   const fi = FILES[f.ev.f]; const nm = fi ? fi.path.split(/[\\/]/).pop() : "?", pos = evPos(fi, f.ev.row, f.ev.line);
-  return nm + (pos ? " · " + pos : "");
+  return nm + (pos ? " · " + pos.trim() : "");
 }
 
 /* ============================================================== drawer */
@@ -676,7 +704,7 @@ function openFinding(id) {
     ["Time", fmtTs(f.t, "full") + (okTs(f.t) ? "" : "  (implausible timestamp)")],
     ["Last occurrence", f.t2 ? fmtTs(f.t2, "full") : ""],
     ["Occurrences", f.cnt > 1 ? f.cnt : ""],
-    ["Host", (f.h || "") + (f.hf ? "  (attributed from the timeline file)" : "")],
+    ["Host", (f.h || "") + (f.hf ? "  (the computer the evidence comes from)" : "")],
     ["Direction", DIRN[f.d] || ""],
     ["Source IP", f.si], ["Source host", f.sh], ["Target IP", f.di], ["Target host", f.dh],
     ["User", f.u], ["Domain", f.dm], ["Account (normalised)", acctOf(f) !== acctRaw(f.u, f.dm) ? acctOf(f) : ""],
@@ -693,8 +721,8 @@ function openFinding(id) {
   const ev = f.ev || {}, fi = FILES[ev.f] || {};
   h += `<h3 class="h">Raw evidence</h3>` + kvRows([
     ["Source file", fi.path || ""], ["Format", fi.format || ""],
-    fi.logs ? ["Event log record", evPos(fi, ev.row, ev.line)] : ["Row / line", evPos(fi, ev.row, ev.line, "  ·  ")],
-    ["Original log source", ev.ls], ["Artifact", ev.art], [fi.logs ? "Parser" : "Plaso parser", ev.par], ["Timestamp meaning", ev.tsd]
+    isNat(fi) ? [evIsLog(fi, ev.line) ? "Event log record" : fi.kind === "image" ? "File in the image" : "Collected file", evPos(fi, ev.row, ev.line)] : ["Row / line", evPos(fi, ev.row, ev.line, "  ·  ")],
+    ["Original log source", ev.ls], ["Artifact", ev.art], [isNat(fi) ? "Parser" : "Plaso parser", ev.par], ["Timestamp meaning", ev.tsd]
   ]);
   const raw = rawOf(f);
   if (raw.length) h += `<table class="t raw" style="margin-top:8px"><tbody>${raw.map(kv => `<tr><td>${esc(kv[0])}</td><td>${esc(kv[1])}</td></tr>`).join("")}</tbody></table>`;
@@ -712,7 +740,7 @@ function relTable(ids, max) {
 }
 function openEdge(e) {
   const ok = e.ok + e.oth;
-  drawer(`<span class="dot" style="background:${mColor(e.m)}"></span>${esc(nodeLabel(e.s))} → ${esc(nodeLabel(e.t))}<div class="small muted" style="font-weight:400;margin-top:4px">${esc(e.m)} · ${ok ? num(ok) + " successful" : "no success"}${e.fail ? " · " + num(e.fail) + " failed" : ""}${e.inf ? " · inferred" : ""}</div>`,
+  drawer(`<span class="dot" style="background:${mColor(e.m)}"></span>${esc(nodeLabel(e.s))} → ${esc(nodeLabel(e.t))}<div class="small muted" style="font-weight:400;margin-top:4px">${esc(e.m)} · ${e.cfg ? plural(ok, "saved entry", "saved entries") : ok ? num(ok) + " successful" : "no success"}${e.fail ? " · " + num(e.fail) + " failed" : ""}${infWord(e) ? " · " + infWord(e) : ""}</div>`,
     kvRows([["Method", e.m], ["First", fmtTs(e.first, "full")], ["Last", fmtTs(e.last, "full")], ["Successful events", num(e.ok)], ["Failed attempts", num(e.fail)], ["Other events", num(e.oth)], ["Accounts", (e.users || []).map(u => `${esc(u[0])} <span class="muted">×${num(u[1])}</span>`).join(", "), true]]) +
     `<h3 class="h">Evidence (${num((e.f || []).length)})</h3>` + relTable(e.f || [], 400));
 }

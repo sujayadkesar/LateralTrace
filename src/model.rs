@@ -189,6 +189,9 @@ pub struct Evidence {
     /// event-log records: the record's own creation time (TimeCreated, µs), 0 when unknown.
     /// Part of the record identity: a log that was cleared restarts its record numbers.
     pub rec_time: i64,
+    /// natively read artifacts: hash of the record's content, so that a shadow copy's
+    /// repetition of the same fact is dropped (0 = not used)
+    pub fact: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -393,8 +396,34 @@ pub struct FileInfo {
     pub min_ts: i64,
     pub max_ts: i64,
     pub warnings: Vec<String>,
+    /// Parts of the evidence that could not be read at all (missing segments, encrypted
+    /// volumes, damaged areas): repeated among the report's warnings.
+    pub lost: Vec<String>,
     /// Event log files of a native EVTX input (empty for plaso timelines).
     pub logs: Vec<LogPart>,
+    /// Images and collected folders: files that evidence points to. Evidence line numbers
+    /// above `logs.len()` are positions in this list.
+    pub paths: Vec<String>,
+    /// Images and collected folders: what was looked for and what was found.
+    pub arts: Vec<ArtStat>,
+    /// Images: container, acquisition details, stored hashes ...
+    pub facts: Vec<(String, String)>,
+    /// read natively from an image or a folder (not a timeline)
+    pub native: bool,
+}
+
+/// How much of one kind of artifact was read.
+#[derive(Clone, Debug, Default)]
+pub struct ArtStat {
+    pub name: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub records: u64,
+    pub failed: u64,
+    pub first: i64,
+    pub last: i64,
+    /// something about the files worth knowing
+    pub notes: Vec<String>,
 }
 
 /// Parse statistics of one .evtx file read natively.
@@ -406,6 +435,10 @@ pub struct LogPart {
     pub recovered: u64,
     pub errors: u64,
     pub bad_chunks: u64,
+    /// record numbers of each chunk: first, last, count, first and last time
+    pub ids: Vec<(u64, u64, u32, i64, i64)>,
+    /// chunks in an unreadable area of an image
+    pub unreadable: u64,
     pub first_error: String,
     pub min_ts: i64,
     pub max_ts: i64,
@@ -413,13 +446,15 @@ pub struct LogPart {
 
 impl LogPart {
     pub fn new(name: &str) -> LogPart {
-        LogPart { name: name.to_string(), size: 0, records: 0, recovered: 0, errors: 0, bad_chunks: 0, first_error: String::new(), min_ts: i64::MAX, max_ts: i64::MIN }
+        LogPart { name: name.to_string(), size: 0, records: 0, recovered: 0, errors: 0, bad_chunks: 0, ids: Vec::new(), unreadable: 0, first_error: String::new(), min_ts: i64::MAX, max_ts: i64::MIN }
     }
     pub fn merge(&mut self, o: &LogPart) {
         self.records += o.records;
         self.recovered += o.recovered;
         self.errors += o.errors;
         self.bad_chunks += o.bad_chunks;
+        self.unreadable += o.unreadable;
+        self.ids.extend_from_slice(&o.ids);
         if self.first_error.is_empty() {
             self.first_error = o.first_error.clone();
         }

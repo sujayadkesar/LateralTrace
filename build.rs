@@ -104,7 +104,7 @@ fn version_info(version: &str) -> Vec<u8> {
     }
     let strings = [
         ("CompanyName", "LateralTrace"),
-        ("FileDescription", "LateralTrace - lateral movement analyzer for plaso timelines and Windows event logs"),
+        ("FileDescription", "LateralTrace - lateral movement analyzer for disk images, plaso timelines and Windows event logs"),
         ("FileVersion", version),
         ("InternalName", "LateralTrace"),
         ("LegalCopyright", "MIT License"),

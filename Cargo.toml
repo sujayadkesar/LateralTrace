@@ -1,8 +1,8 @@
 [package]
 name = "lateraltrace"
-version = "2.3.1"
+version = "2.4.0"
 edition = "2021"
-description = "LateralTrace - remote access & lateral movement analyzer for plaso timelines and Windows event logs"
+description = "LateralTrace - remote access & lateral movement analyzer for disk images, plaso timelines and Windows event logs"
 license = "MIT"
 repository = "https://github.com/sujayadkesar/LateralTrace"
 publish = false

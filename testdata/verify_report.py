@@ -11,6 +11,10 @@
    checks that every event-log finding, edge and chain is found again; on
    Windows also that every record reads exactly as Windows' own event log API
    renders it; and that damaged, truncated and cleared logs are handled
+6. disk images: writes one synthetic Windows volume in every supported container
+   (gen_image.py), checks that all of them give the same findings, that activity the
+   event logs no longer show is found from other artifacts, and that damaged, incomplete,
+   encrypted and foreign images are reported as such instead of failing
 Exit code 0 when everything passes.
 """
 import argparse
@@ -301,6 +305,75 @@ def check_native(a, scen, D, check):
           lg.get(tr, [0, 0, 0])[2] > 120 and "the copy is truncated" in w, str(lg.get(tr)))
 
 
+# ---------------------------------------------------------------- disk images
+def check_images(a, check):
+    import concurrent.futures
+    import gen_image
+    img = os.path.join(HERE, "scenario_image")
+    gen_image.main([])
+    out = os.path.join(a.out, "images")
+    os.makedirs(out, exist_ok=True)
+
+    def one(rel, *more):
+        base = os.path.join(out, re.sub(r"[^\w.]", "_", rel))
+        cmd = [a.exe, "analyze", os.path.join(img, *rel.split("/")), "-o", base + ".html", "--json", base + ".json"] + list(more)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        d = json.load(open(base + ".json", encoding="utf-8")) if r.returncode == 0 else None
+        return d, r.stdout + r.stderr
+
+    good = ["WS03.dd", "WS03_volume.img", "WS03_gpt.raw", "split/WS03.001", "split/WS03.003", "WS03.E01", "WS03.E03", "WS03.Ex01", "WS03.vhd", "WS03.vhdx", "WS03.vmdk", "WS03.vdi", "WS03.qcow2"]
+    bad = ["bad/missing.E01", "bad/cut.dd", "bad/noboot.dd", "bad/flipped.E01", "bad/truncated.E01", "bad/empty.dd", "bad/bitlocker.dd", "bad/ext4.dd"]
+    with concurrent.futures.ThreadPoolExecutor(4) as ex:
+        R = dict(zip(good + bad + ["collected"], ex.map(one, good + bad + ["collected"])))
+    crashed = [k for k, (d, t) in R.items() if d is None]
+    check("Disk images: every image, also the damaged ones, ends in a report", not crashed, "; ".join(f"{k}: {R[k][1][-200:]}" for k in crashed))
+    if crashed:
+        return
+    sig = lambda d: sorted(json.dumps([f["r"], f["s"], f["t"], f["n"], f["d"], f.get("x"), f.get("u"), f["ev"].get("art"), f["ev"].get("raw")]) for f in d["f"])
+    D = R["WS03.dd"][0]
+    want = sig(D)
+    diff = [k for k in good if sig(R[k][0]) != want]
+    check(f"Disk images: {len(good)} containers and segments (raw, volume, GPT, split, E01, Ex01, VHD, VHDX, VMDK, VDI, QCOW2) give the same {len(want)} findings", not diff and len(want) > 60, str(diff))
+
+    F = D["f"]
+    us = lambda t: int(dt.datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp()) * 1_000_000
+    near = lambda f, t: f["t"] is not None and abs(f["t"] - us(t)) < 60_000_000
+    has = lambda rule, text, sev=0, t=None, art="": any(f["r"] == rule and text in f["n"] and f["s"] >= sev and (t is None or near(f, t)) and art in (f["ev"].get("art") or "") for f in F)
+    check("Disk images: the computer is named from its registry", D["files"][0]["host"] == "WS03", D["files"][0]["host"])
+    check("Without event logs: the incoming RDP session missing from the log is found (virtual input devices, rdpclip, tstheme)",
+          has("COR-RDP-IN", "the event logs cover but do not record", 3, "2026-03-14 03:10:05") and has("RDP-IN-ART", "incoming RDP session connected", 2, "2026-03-14 03:10:05") and has("EXEC-ART", "RDP clipboard", 1, "2026-03-14 03:10:08"))
+    out_f = [f for f in F if f["r"] == "COR-RDP-OUT"]
+    check("Without event logs: the outgoing RDP session to DC01 is confirmed by independent sources", len(out_f) == 1 and out_f[0]["dh"] == "DC01" and "independent sources" in out_f[0]["n"], str([f["n"] for f in out_f]))
+    check("RDP client traces: jump list, MRU, server list, local devices, Default.rdp, bitmap cache, mstsc in prefetch, UserAssist and BAM",
+          has("RDP-OUT-ART", "Jump list", 1) and has("REG", "RDP client MRU entry") and has("REG", "RDP client history") and has("RDP-OUT-ART", "LocalDevices") and has("RDP-OUT-ART", "connection file (.rdp) for DC01", art="Default.rdp")
+          and has("RDP-OUT-ART", "bitmap cache") and all(has("EXEC-ART", f"(mstsc) \u2014 {k} evidence") for k in ("Prefetch", "UserAssist", "BAM")))
+    gone = [f for f in F if "(deleted)" in (f["ev"].get("art") or "")]
+    check("Deleted files: the .rdp file removed by the intruder is read from the file table and its deletion found in the change journal",
+          any("DC01" in f["n"] and any("has been deleted" in w for w in f.get("why") or []) for f in gone) and has("USN", "RDP connection file deleted: dc.rdp", 1, "2026-03-14 03:41:00"), str([f["n"] for f in gone]))
+    gaps = [f["n"] + " " + " ".join(f.get("why") or []) + " " + (f.get("x") or "") for f in F if f["r"] == "COR-LOG-GAP"]
+    check("Tampered event logs: a missing log, missing records (numbers 25-27) and a log that starts anew are reported",
+          any("missing: Application" in g for g in gaps) and any("25-27" in g for g in gaps) and any("Security event log starts anew" in g for g in gaps), str(gaps)[:300])
+    check("PsExec on both sides is found without event logs (prefetch, BAM, service key, change journal)",
+          has("EXEC-ART", "PsExec (x64)", 3, "2026-03-14 03:22:01") and has("REG", "PSEXESVC", 3, "2026-03-14 03:30:00") and has("USN", "PSEXESVC.exe", 3))
+
+    lost = lambda k: " ".join(R[k][0]["files"][0].get("lost") or [])
+    check("Incomplete images: a missing segment and a cut-off image are named as missing evidence, the rest is analysed",
+          "segment file(s) 2" in lost("bad/missing.E01") and "cut off" in lost("bad/cut.dd") and len(R["bad/cut.dd"][0]["f"]) >= 60, lost("bad/missing.E01") + " | " + lost("bad/cut.dd"))
+    check("Damaged images: a broken chunk is reported and skipped, a broken boot sector is replaced by its backup",
+          "could not be read" in lost("bad/flipped.E01") and len(R["bad/flipped.E01"][0]["f"]) >= 60 and sig(R["bad/noboot.dd"][0]) == want, lost("bad/flipped.E01"))
+    msg = {"bad/truncated.E01": "chunk table", "bad/empty.dd": "no file system", "bad/bitlocker.dd": "encrypted", "bad/ext4.dd": "ext2/3/4"}
+    check("Unreadable images: cut-off, empty, BitLocker and Linux images say why nothing was read", all(v in lost(k) for k, v in msg.items()), str({k: lost(k) for k in msg})[:400])
+    C = R["collected"][0]
+    miss = [f["n"] for f in F if f["r"] in ("RDP-IN-ART", "RDP-OUT-ART", "EXEC-ART", "COR-RDP-IN", "COR-RDP-OUT") and "Change journal" not in f["n"] and "(deleted)" not in (f["ev"].get("art") or "") and f["n"] not in {g["n"] for g in C["f"]}]
+    check("Collected folder of the same computer: the same RDP and execution traces as from the image", C["files"][0]["host"] == "WS03" and not miss, str(miss))
+
+    # evidence is never written to
+    seg = os.path.join(img, "WS03.E02")
+    size = os.path.getsize(seg)
+    r = subprocess.run([a.exe, "analyze", "-q", os.path.join(img, "WS03.E01"), "-o", seg], capture_output=True, text=True)
+    check("Evidence protection: a segment of the image is refused as the report file", r.returncode != 0 and os.path.getsize(seg) == size, r.stdout + r.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.path.join(HERE, "..", "release", "LateralTrace.exe"))
@@ -466,6 +539,7 @@ def main():
         check_native(a, scen, D, check)
     check_zones(a, scen, D, check)
     check_rdp_targets(a, scen, check)
+    check_images(a, check)
 
     width = max(len(n) for n, _, _ in results)
     fails = 0

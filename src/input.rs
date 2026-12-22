@@ -26,6 +26,10 @@ pub enum Fmt {
     Plaso,
     /// Windows event logs read natively: one .evtx file, or a folder of them.
     Evtx,
+    /// a disk image (E01, raw, VHD, VMDK ...)
+    Image,
+    /// files collected from one computer, or a single artifact file
+    Triage,
 }
 
 impl Fmt {
@@ -36,6 +40,8 @@ impl Fmt {
             Fmt::Jsonl => "psort json_line",
             Fmt::Plaso => "plaso storage (.plaso)",
             Fmt::Evtx => "Windows event logs (native EVTX)",
+            Fmt::Image => "disk image",
+            Fmt::Triage => "collected files of one computer",
         }
     }
 }
@@ -93,6 +99,8 @@ pub enum RawSrc<'a> {
     Plaso(&'a Map<String, Value>, i64, i64),
     /// natively read event record and the path of its .evtx file
     Evtx(&'a evtxfile::Record, &'a str),
+    /// fact read natively from an artifact
+    Native(&'a crate::art::NRec),
 }
 
 pub struct Rec<'a> {
@@ -180,6 +188,23 @@ impl<'a> Rec<'a> {
                 v.push(("xml_string".to_string(), r.xml.clone()));
                 v
             }
+            RawSrc::Native(r) => {
+                let mut v = vec![("source_file".to_string(), self.display_name.clone())];
+                if r.line > 0 {
+                    v.push(("entry".to_string(), r.line.to_string()));
+                }
+                if r.ts != NO_TS {
+                    v.push(("timestamp".to_string(), fmt_ts_full(r.ts)));
+                    v.push(("timestamp_desc".to_string(), r.desc.to_string()));
+                }
+                if !r.user.is_empty() {
+                    v.push(("username".to_string(), r.user.clone()));
+                }
+                v.push(("data_type".to_string(), r.dt.to_string()));
+                v.push(("message".to_string(), r.msg.clone()));
+                v.extend(r.attrs.iter().map(|(k, x)| (k.to_string(), x.clone())));
+                v
+            }
         }
     }
 
@@ -189,13 +214,14 @@ impl<'a> Rec<'a> {
             RawSrc::Json(m) | RawSrc::Plaso(m, _, _) => m.get(k).filter(|v| !v.is_null()).map(json_str),
             RawSrc::Csv(r, l) => l.col(k).and_then(|i| r.get(i)).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).into_owned()),
             RawSrc::Evtx(..) => None,
+            RawSrc::Native(r) => r.attrs.iter().find(|a| a.0 == k).map(|a| a.1.clone()),
         }
     }
 
     pub fn evidence(&self) -> Evidence {
         let mut log_source;
         if let Some(e) = &self.evtx {
-            let file = self.display_name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("").replace("%4", "/");
+            let file = self.display_name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("").trim_end_matches(" (deleted)").replace("%4", "/");
             log_source = if !file.is_empty() { file } else if !e.channel.is_empty() { e.channel.clone() } else { "EVTX".into() };
             log_source.push_str(&format!(" | {} | EventID {}", e.provider, e.eid));
             if !e.record.is_empty() {
@@ -231,6 +257,15 @@ impl<'a> Rec<'a> {
                 _ if self.evtx.is_some() => self.attr("xml_string").and_then(|x| crate::evtx::time_created(&x)).unwrap_or(0),
                 _ => 0,
             },
+            fact: match &self.raw_src {
+                RawSrc::Native(r) => {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (r.dt, r.ts, r.desc, &r.user, &r.msg).hash(&mut h);
+                    h.finish() | 1
+                }
+                _ => 0,
+            },
         }
     }
 
@@ -246,22 +281,37 @@ impl<'a> Rec<'a> {
 
 pub fn detect(path: &Path) -> Result<Fmt, String> {
     if path.is_dir() {
-        return if evtx_paths(path).is_empty() { Err("folder holds no .evtx event logs".into()) } else { Ok(Fmt::Evtx) };
+        return if is_system_root(path) || has_loose_artifacts(path) {
+            Ok(Fmt::Triage)
+        } else if evtx_paths(path).is_empty() {
+            Err("folder holds no .evtx event logs and no Windows artifacts".into())
+        } else {
+            Ok(Fmt::Evtx)
+        };
+    }
+    match crate::disk::sniff(path) {
+        Some(Ok(_)) => return Ok(Fmt::Image),
+        Some(Err(e)) => return Err(e),
+        None => {}
     }
     let mut f = File::open(path).map_err(|e| format!("cannot open: {}", e))?;
     let mut head = vec![0u8; 8192];
     let n = f.read(&mut head).map_err(|e| e.to_string())?;
     head.truncate(n);
     if head.starts_with(b"SQLite format 3\0") {
-        return Ok(Fmt::Plaso);
+        return Ok(if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ActivitiesCache.db")) { Fmt::Triage } else { Fmt::Plaso });
     }
     if evtxfile::is_evtx(&head) {
         return Ok(Fmt::Evtx);
     }
+    if is_artifact_file(path) {
+        return Ok(Fmt::Triage);
+    }
     let text = String::from_utf8_lossy(&head);
     let t = text.trim_start_matches('\u{feff}').trim_start();
     if t.starts_with('{') {
-        return Ok(Fmt::Jsonl);
+        let plaso = ["\"__container_type__\"", "\"data_type\"", "\"timestamp\""].iter().any(|k| t.contains(k));
+        return if plaso { Ok(Fmt::Jsonl) } else { Err("a JSON file, but not plaso's json_line output".into()) };
     }
     let first = t.lines().next().unwrap_or("").to_ascii_lowercase();
     if first.starts_with("date,time,timezone,macb") {
@@ -270,7 +320,7 @@ pub fn detect(path: &Path) -> Result<Fmt, String> {
     if first.contains("datetime") || first.contains("timestamp") || first.contains("message") || first.contains(",desc,") {
         return Ok(Fmt::Dynamic);
     }
-    Err("unrecognised input (expected psort dynamic/l2tcsv CSV, json_line, .plaso or a Windows .evtx event log)".into())
+    Err("unrecognised input (expected a disk image, a collected folder or artifact file, a Windows .evtx event log, or plaso output: .plaso, json_line, dynamic or l2tcsv CSV)".into())
 }
 
 fn is_evtx_name(p: &Path) -> bool {
@@ -287,8 +337,60 @@ pub fn evtx_paths(path: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Does a folder hold a Windows system drive: `Windows\\System32` or `Users\\<name>\\NTUSER.DAT`?
+/// Collectors name it `C`, `C%3A`, ... and copy only the files they were asked for.
+pub fn is_system_root(d: &Path) -> bool {
+    let sub = |d: &Path, n: &[&str]| -> Vec<PathBuf> {
+        std::fs::read_dir(d).map(|r| r.flatten().filter(|e| n.is_empty() || n.iter().any(|x| e.file_name().eq_ignore_ascii_case(x))).map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+    };
+    if sub(d, &["Windows"]).iter().any(|w| !sub(w, &["System32", "Prefetch", "AppCompat"]).is_empty()) {
+        return true;
+    }
+    sub(d, &["Users", "Documents and Settings"]).iter().any(|u| sub(u, &[]).iter().any(|p| p.join("NTUSER.DAT").is_file() || p.join("AppData").join("Roaming").join("Microsoft").join("Windows").is_dir()))
+}
+
+/// Artifact files lying in a folder without their original folder structure.
+fn has_loose_artifacts(d: &Path) -> bool {
+    std::fs::read_dir(d).map(|r| r.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_file()) && is_artifact_file(&e.path()))).unwrap_or(false)
+}
+
+/// A single file worth reading on its own (event logs and images are recognised elsewhere).
+pub fn is_artifact_file(p: &Path) -> bool {
+    use crate::art::{classify, hunt, Kind};
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match classify(&name) {
+        Some(Kind::Evtx | Kind::Lnk | Kind::ConnFile | Kind::KnownHosts | Kind::AuthKeys) => false,
+        // these names are used for other things too: look inside
+        Some(Kind::System | Kind::Software | Kind::Sam | Kind::Prefetch | Kind::Ual | Kind::RdpCache) => hunt::sniff_artifact(p).is_some(),
+        Some(_) => true,
+        None => !name.contains('.') && hunt::sniff_artifact(p).is_some() || name.ends_with(".mdb") && hunt::sniff_artifact(p).is_some() || name.ends_with(".hve") || name.ends_with("ntuser.dat") || name.starts_with("ntuser") && name.ends_with(".dat"),
+    }
+}
+
 /// Bytes an input will read (a folder of event logs counts its .evtx files).
 pub fn input_size(path: &Path) -> u64 {
+    if path.is_dir() && detect(path) == Ok(Fmt::Triage) {
+        // an estimate from the largest files; the exact work is known after the search
+        fn sum(d: &Path, depth: usize, left: &mut u32) -> u64 {
+            let Ok(r) = std::fs::read_dir(d) else { return 0 };
+            let mut n = 0;
+            for e in r.flatten() {
+                if *left == 0 || depth > 40 {
+                    break;
+                }
+                *left -= 1;
+                let Ok(t) = e.file_type() else { continue };
+                n += if t.is_dir() { sum(&e.path(), depth + 1, left) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+            }
+            n
+        }
+        return sum(path, 0, &mut 200_000);
+    }
+    if path.is_file() {
+        if let Some(Ok(k)) = crate::disk::sniff(path) {
+            return crate::disk::stored_size(path, k);
+        }
+    }
     if path.is_dir() {
         evtx_paths(path).iter().map(|p| file_size(p)).sum()
     } else {
@@ -296,19 +398,24 @@ pub fn input_size(path: &Path) -> u64 {
     }
 }
 
-/// Expand folders into supported inputs. A folder that directly holds .evtx event
-/// logs (e.g. `Windows\System32\winevt\Logs` in a triage collection) becomes one
-/// input, analysed as one host's event log set.
+/// Expand folders into supported inputs. A folder that holds a computer's system drive
+/// (a collection, a mounted volume) is one input, and so is a folder that directly holds
+/// .evtx event logs or loose artifact files. Disk images, plaso storage files and
+/// timelines are found by their content.
 pub fn expand_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     fn walk(p: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-        if depth > 8 {
+        if depth > 12 {
+            return;
+        }
+        if is_system_root(p) {
+            out.push(p.to_path_buf());
             return;
         }
         if let Ok(rd) = std::fs::read_dir(p) {
             let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             ents.sort();
-            let mut has_evtx = false;
+            let (mut has_evtx, mut loose) = (false, false);
             for e in ents {
                 if e.is_dir() {
                     walk(&e, out, depth + 1);
@@ -316,12 +423,22 @@ pub fn expand_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
                     has_evtx = true;
                 } else {
                     let ext = e.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-                    if ["csv", "jsonl", "json", "plaso"].contains(&ext.as_str()) && detect(&e).is_ok() {
-                        out.push(e);
+                    if ["csv", "jsonl", "json", "plaso"].contains(&ext.as_str()) {
+                        if detect(&e).is_ok() {
+                            out.push(e);
+                        }
+                    } else if let Some(r) = crate::disk::sniff(&e) {
+                        if let Ok(k) = r {
+                            if !crate::disk::is_later_segment(&e, k) {
+                                out.push(e);
+                            }
+                        }
+                    } else if !loose {
+                        loose = is_artifact_file(&e);
                     }
                 }
             }
-            if has_evtx {
+            if has_evtx || loose {
                 out.push(p.to_path_buf());
             }
         }
@@ -330,11 +447,14 @@ pub fn expand_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
         if p.is_dir() {
             walk(p, &mut out, 0);
         } else {
-            out.push(p.clone());
+            out.push(crate::disk::first_segment(p).unwrap_or_else(|| p.clone()));
         }
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.canonicalize().unwrap_or(p.clone())));
+    // a folder of loose artifacts is read with everything below it
+    let whole: Vec<PathBuf> = out.iter().filter(|p| p.is_dir() && detect(p) == Ok(Fmt::Triage)).cloned().collect();
+    out.retain(|p| !(p.is_dir() && whole.iter().any(|w| p != w && p.starts_with(w))));
     out
 }
 
@@ -369,6 +489,26 @@ enum Batch {
     /// raw 64 KiB EVTX chunks with the path of their file
     /// (log path, 1-based position of the log in the input's sorted list, chunk)
     Evtx(Vec<(Arc<str>, u32, Vec<u8>)>),
+    /// parts of an event log on an image or in a folder: the worker reads them itself
+    Chunks(Arc<LogJob>, Vec<u64>),
+    /// one artifact file: position in the list
+    Art(Arc<HuntJob>, usize),
+}
+
+struct LogJob {
+    file: evtxfile::EvtxFile,
+    name: Arc<str>,
+    no: u32,
+    size: u64,
+    prog_share: f64,
+}
+
+struct HuntJob {
+    items: Vec<crate::art::hunt::Item>,
+    ctx: crate::art::Ctx,
+    /// evidence line number of the first item (after the event logs)
+    base: u64,
+    prog_share: f64,
 }
 
 const BATCH: usize = 4096;
@@ -420,11 +560,17 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
         handles.push(std::thread::spawn(move || worker(file_idx, rx, engine, lay, prog)));
     }
 
+    info.native = matches!(fmt, Fmt::Image | Fmt::Triage);
+    let mut hunted: Option<Hunted> = None;
     let read_res: Result<u64, String> = match fmt {
         Fmt::Dynamic | Fmt::L2t => read_csv(csv_reader.take().unwrap(), &tx, prog),
         Fmt::Jsonl => read_jsonl(path, &tx, prog),
         Fmt::Plaso => read_plaso(path, &tx, prog, &mut info),
         Fmt::Evtx => read_evtx(path, &tx, prog, &mut info),
+        Fmt::Image | Fmt::Triage => read_hunt(path, fmt, &tx, prog, &mut info, threads).map(|h| {
+            hunted = Some(h);
+            0
+        }),
     };
     drop(tx);
     let mut out = Out::default();
@@ -438,17 +584,24 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
         }
     }
     if fmt == Fmt::Evtx {
-        evtx_summary(path, &mut info, &out);
+        let files = evtx_paths(path);
+        info.format = if path.is_dir() { format!("Windows event logs (native EVTX, {} files)", files.len()) } else { Fmt::Evtx.name().to_string() };
+        let l: Vec<_> = files.iter().map(|f| (f.display().to_string(), f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), file_size(f))).collect();
+        evtx_summary(&l, &mut info, &out);
     }
     match read_res {
-        Ok(_) if fmt == Fmt::Evtx => info.rows = out.rows,
+        Ok(_) if matches!(fmt, Fmt::Evtx | Fmt::Image | Fmt::Triage) => info.rows = out.rows,
         Ok(rows) => info.rows = rows,
         Err(e) => {
             info.errors += 1;
             if info.first_error.is_empty() {
                 info.first_error = e.clone();
             }
-            info.warnings.push(format!("read stopped early: {}", e));
+            if out.rows == 0 && info.lost.is_empty() {
+                info.lost.push(format!("nothing could be read from it: {}", e));
+            } else {
+                info.warnings.push(format!("read stopped early: {}", e));
+            }
             info.rows = out.rows;
         }
     }
@@ -512,6 +665,9 @@ pub fn process_file(file_idx: u32, path: &Path, engine: &Arc<Engine>, prog: &Arc
     }
     if fmt == Fmt::Evtx {
         evtx_hive(path, file_idx, &mut info, &mut out);
+    }
+    if let Some(h) = hunted {
+        hunt_summary(h, file_idx, &mut info, &mut out);
     }
     info.seconds = start.elapsed().as_secs_f64();
     (info, out)
@@ -608,57 +764,24 @@ fn worker(file_idx: u32, rx: Arc<Mutex<Receiver<Batch>>>, engine: Arc<Engine>, l
             }
             Batch::Evtx(chunks) => {
                 for (path, log_no, data) in &chunks {
-                    let co = evtxfile::parse_chunk(data, true);
-                    prog.rows.fetch_add(co.records.len() as u64, Ordering::Relaxed);
-                    let mut st = LogPart::new(path);
-                    st.errors = co.errors as u64;
-                    st.bad_chunks = co.bad_header as u64;
-                    st.first_error = co.first_error.clone();
-                    for r in &co.records {
-                        out.rows += 1;
-                        st.records += 1;
-                        st.recovered += r.recovered as u64;
-                        let ts = evtxfile::filetime_us(if r.created != 0 { r.created } else { r.written });
-                        out.see_ts(ts);
-                        if crate::rules::plausible_ts(ts) {
-                            st.min_ts = st.min_ts.min(ts);
-                            st.max_ts = st.max_ts.max(ts);
-                        }
-                        if !engine.prefilter_text(r.xml.as_bytes()) {
-                            let c = norm_host(xml_text(&r.xml, "Computer"));
-                            if !c.is_empty() {
-                                *out.host_counts.entry(c).or_insert(0) += 1;
-                            }
-                            continue;
-                        }
-                        let e = evtx::from_native(&r.xml);
-                        if e.eid == 0 {
-                            continue;
-                        }
-                        out.candidates += 1;
-                        let rec = Rec {
-                            file: file_idx,
-                            // native evidence is cited as "<log> record <id>": row = EventRecordID,
-                            // line = the log's position in FileInfo.logs (1-based)
-                            row: r.id,
-                            line: *log_no as u64,
-                            ts,
-                            ts_desc: "Creation Time".into(),
-                            parser: "winevtx (LateralTrace native EVTX reader)".into(),
-                            data_type: "windows:evtx:record".into(),
-                            source_long: "WinEVTX".into(),
-                            display_name: path.to_string(),
-                            message: String::new(),
-                            hostname: String::new(),
-                            username: String::new(),
-                            evtx: Some(e),
-                            raw_src: RawSrc::Evtx(r, path),
-                        };
-                        engine.analyze(&rec, &mut out);
-                    }
-                    out.evtx_logs.entry(path.to_string()).or_insert_with(|| LogPart::new(path)).merge(&st);
+                    evtx_chunk(file_idx, path, *log_no, data, &engine, &prog, &mut out);
                 }
             }
+            Batch::Chunks(job, list) => {
+                let mut buf = Vec::new();
+                for i in list {
+                    let mark = crate::disk::damage_mark();
+                    let r = if i < job.file.chunks { job.file.read_chunk(i, &mut buf) } else { job.file.read_partial(&mut buf) };
+                    if r.is_ok() {
+                        evtx_chunk(file_idx, &job.name, job.no, &buf, &engine, &prog, &mut out);
+                    }
+                    if crate::disk::damage_mark() != mark {
+                        out.evtx_logs.entry(job.name.to_string()).or_insert_with(|| LogPart::new(&job.name)).unreadable += 1;
+                    }
+                    prog.bytes_done.fetch_add((evtxfile::CHUNK_SIZE as f64 * job.prog_share) as u64, Ordering::Relaxed);
+                }
+            }
+            Batch::Art(job, i) => art_item(file_idx, &job, i, &engine, &prog, &mut out),
         }
         let added = out.findings.len() - before;
         if added > 0 {
@@ -667,6 +790,370 @@ fn worker(file_idx: u32, rx: Arc<Mutex<Receiver<Batch>>>, engine: Arc<Engine>, l
     }
     out.l2t_zones = crate::tz::take_stats();
     out
+}
+
+/// Parse one 64 KiB chunk of an event log and run the rules on its records.
+fn evtx_chunk(file_idx: u32, path: &Arc<str>, log_no: u32, data: &[u8], engine: &Engine, prog: &Progress, out: &mut Out) {
+    let co = evtxfile::parse_chunk(data, true);
+    prog.rows.fetch_add(co.records.len() as u64, Ordering::Relaxed);
+    let mut st = LogPart::new(path);
+    st.errors = co.errors as u64;
+    st.bad_chunks = co.bad_header as u64;
+    st.first_error = co.first_error.clone();
+    let mut live: Vec<_> = co.records.iter().filter(|r| !r.recovered).collect();
+    live.sort_by_key(|r| r.id);
+    // one entry per run of consecutive record numbers, so a missing record shows exactly
+    for run in live.chunk_by(|a, b| b.id <= a.id + 1) {
+        let (a, b) = (run[0], run[run.len() - 1]);
+        st.ids.push((a.id, b.id, run.len() as u32, evtxfile::filetime_us(a.written), evtxfile::filetime_us(b.written)));
+    }
+    for r in &co.records {
+        out.rows += 1;
+        st.records += 1;
+        st.recovered += r.recovered as u64;
+        let ts = evtxfile::filetime_us(if r.created != 0 { r.created } else { r.written });
+        out.see_ts(ts);
+        if crate::rules::plausible_ts(ts) {
+            st.min_ts = st.min_ts.min(ts);
+            st.max_ts = st.max_ts.max(ts);
+        }
+        if !engine.prefilter_text(r.xml.as_bytes()) {
+            let c = norm_host(xml_text(&r.xml, "Computer"));
+            if !c.is_empty() {
+                *out.host_counts.entry(c).or_insert(0) += 1;
+            }
+            continue;
+        }
+        let e = evtx::from_native(&r.xml);
+        if e.eid == 0 {
+            continue;
+        }
+        out.candidates += 1;
+        let rec = Rec {
+            file: file_idx,
+            // native evidence is cited as "<log> record <id>": row = EventRecordID,
+            // line = the log's position in FileInfo.logs (1-based)
+            row: r.id,
+            line: log_no as u64,
+            ts,
+            ts_desc: "Creation Time".into(),
+            parser: "winevtx (LateralTrace native EVTX reader)".into(),
+            data_type: "windows:evtx:record".into(),
+            source_long: "WinEVTX".into(),
+            display_name: path.to_string(),
+            message: String::new(),
+            hostname: String::new(),
+            username: String::new(),
+            evtx: Some(e),
+            raw_src: RawSrc::Evtx(r, path),
+        };
+        engine.analyze(&rec, out);
+    }
+    out.evtx_logs.entry(path.to_string()).or_insert_with(|| LogPart::new(path)).merge(&st);
+}
+
+// ----- images and collected folders -----
+
+/// Read one artifact file and run the rules on what it says. A file that trips a parser
+/// costs that file, not the analysis.
+fn art_item(file_idx: u32, job: &HuntJob, i: usize, engine: &Engine, prog: &Progress, out: &mut Out) {
+    let it = &job.items[i];
+    let mut recs = Vec::new();
+    let mark = crate::disk::damage_mark();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::art::hunt::read_item(it, &job.ctx, &|| prog.cancelled(), &mut recs)));
+    let damaged = crate::disk::damage_mark() != mark;
+    let st = out.arts.entry(it.kind).or_default();
+    st.files += 1;
+    st.bytes += it.size;
+    st.records += recs.len() as u64;
+    match res {
+        Ok(Ok(note)) => {
+            if !note.is_empty() {
+                out.art_notes.push((i, note, false));
+            }
+        }
+        Ok(Err(e)) => {
+            // a deleted file whose space was reused is not an error; neither is a user file in
+            // a restore point, where Windows preserves system files only
+            if it.state > 0 {
+                out.art_notes.push((i, format!("not usable ({})", e), false));
+            } else if !it.deleted {
+                st.failed += 1;
+                out.art_notes.push((i, e, true));
+            }
+        }
+        Err(_) => {
+            st.failed += 1;
+            out.art_notes.push((i, "its content is damaged in a way this version cannot handle; it was skipped".into(), true));
+        }
+    }
+    if damaged {
+        out.art_notes.push((i, "part of it lies in an unreadable area of the image; it was read as far as possible".into(), true));
+    }
+    for r in &recs {
+        if crate::rules::plausible_ts(r.ts) {
+            let st = out.arts.entry(it.kind).or_default();
+            st.first = crate::rules::min_ts(st.first, r.ts);
+            st.last = crate::rules::max_ts(st.last, r.ts);
+        }
+    }
+    prog.rows.fetch_add(recs.len() as u64, Ordering::Relaxed);
+    out.rows += recs.len() as u64;
+    out.candidates += recs.len() as u64;
+    let owner = if matches!(it.kind, crate::art::Kind::NtUser | crate::art::Kind::UsrClass | crate::art::Kind::Timeline) { crate::art::files::user_in(&it.path) } else { String::new() };
+    for r in &recs {
+        let rec = Rec {
+            file: file_idx,
+            row: r.line,
+            line: job.base + i as u64,
+            ts: r.ts,
+            ts_desc: r.desc.into(),
+            parser: "LateralTrace".into(),
+            data_type: r.dt.into(),
+            source_long: it.kind.label().into(),
+            display_name: it.path.clone(),
+            message: r.msg.clone(),
+            hostname: String::new(),
+            // records of a user's own hive do not repeat whose it is
+            username: if r.user.is_empty() { owner.clone() } else { r.user.clone() },
+            evtx: None,
+            raw_src: RawSrc::Native(r),
+        };
+        engine.analyze(&rec, out);
+    }
+    prog.bytes_done.fetch_add((it.size as f64 * job.prog_share) as u64, Ordering::Relaxed);
+}
+
+/// What is needed after the workers are done.
+struct Hunted {
+    job: Arc<HuntJob>,
+    logs: Vec<(String, String, u64)>,
+    format: String,
+    facts: Vec<(String, String)>,
+    notes: Vec<String>,
+    health: Vec<Arc<crate::disk::Health>>,
+}
+
+fn read_hunt(path: &Path, fmt: Fmt, tx: &std::sync::mpsc::SyncSender<Batch>, prog: &Progress, info: &mut FileInfo, threads: usize) -> Result<Hunted, String> {
+    use crate::art::{hunt, Kind};
+    let start = prog.bytes_done.load(Ordering::Relaxed);
+    // the search takes a fifth of the bar, reading what was found the rest
+    let budget = info.size / 5;
+    let mut f = if fmt == Fmt::Image { hunt::image(path, prog, threads, budget)? } else { hunt::folder(path, prog, threads, budget)? };
+    if !f.fatal.is_empty() {
+        info.format = f.format.clone();
+        info.facts = f.facts;
+        info.warnings.extend(f.notes);
+        return Err(f.fatal);
+    }
+    prog.set_stage("Reading accounts and configuration");
+    hunt::context(&mut f);
+    if let Some(z) = hunt::main_hive(&f.items, Kind::System).and_then(|i| hunt::open_hive(i).ok()).and_then(|h| crate::regf::system_net(&h)).and_then(|n| n.time_zone) {
+        f.ctx.zone = crate::tz::olson(&z.0, z.1);
+    }
+    let (logs, items): (Vec<_>, Vec<_>) = f.items.into_iter().partition(|i| i.kind == Kind::Evtx);
+    let work: u64 = logs.iter().chain(&items).map(|i| i.size).sum::<u64>().max(1);
+    let share = info.size.saturating_sub(budget) as f64 / work as f64;
+    prog.bytes_done.store(start + budget, Ordering::Relaxed);
+    let job = Arc::new(HuntJob { base: logs.len() as u64 + 1, items, ctx: f.ctx, prog_share: share });
+    let gone = || Err("analysis workers stopped".to_string());
+
+    // artifacts first: they are small and say most when the logs were cleared
+    prog.set_stage(&format!("Reading {} artifact files", job.items.len()));
+    let mut order: Vec<usize> = (0..job.items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(job.items[i].size.min(1 << 40)));
+    for i in order {
+        if prog.cancelled() {
+            return Err("cancelled".into());
+        }
+        if tx.send(Batch::Art(job.clone(), i)).is_err() {
+            return gone();
+        }
+    }
+    // Event logs: chunks a newer state of the same log already had are skipped by the
+    // chunk header, which carries record numbers and checksums.
+    let mut seen: HashMap<String, std::collections::HashSet<[u8; 120]>> = HashMap::new();
+    let mut names = Vec::new();
+    // shadow copy -> its logs whose contents Windows did not keep
+    let mut lost: std::collections::BTreeMap<String, u64> = Default::default();
+    for (k, l) in logs.iter().enumerate() {
+        if prog.cancelled() {
+            return Err("cancelled".into());
+        }
+        let fname = l.path.rsplit('\\').next().unwrap_or("").to_string();
+        prog.set_stage(&format!("Reading event logs {}/{}: {}", k + 1, logs.len(), fname));
+        names.push((l.path.clone(), l.path.clone(), l.size));
+        let file = match l.place.open().and_then(evtxfile::EvtxFile::from_src) {
+            Ok(x) => x,
+            Err(e) => {
+                if l.state > 0 && !l.deleted {
+                    let copy = l.path.split_once(": ").map(|x| x.0).unwrap_or("Shadow copy").to_string();
+                    *lost.entry(copy).or_default() += 1;
+                } else if !l.deleted {
+                    info.errors += 1;
+                    info.warnings.push(format!("{}: skipped, {}", l.path, e));
+                }
+                continue;
+            }
+        };
+        let low = l.path.to_lowercase();
+        let same = low.trim_end_matches(" (deleted)").rsplit('\\').next().unwrap_or("").to_string();
+        let set = seen.entry(same).or_default();
+        let n = file.chunks + u64::from(file.partial >= 512);
+        if file.partial >= 512 && !l.deleted {
+            info.warnings.push(format!("{}: the file ends inside chunk {} ({} of 65536 bytes): the copy is truncated; records in that chunk were read as far as they are complete", l.path, file.chunks, file.partial));
+        }
+        let job = Arc::new(LogJob { file, name: Arc::from(l.path.as_str()), no: k as u32 + 1, size: l.size, prog_share: share });
+        let _ = job.size;
+        let mut list = Vec::with_capacity(16);
+        for i in 0..n {
+            if let Some(h) = job.file.chunk_key(i) {
+                if !seen_insert(set, h) {
+                    prog.bytes_done.fetch_add((evtxfile::CHUNK_SIZE as f64 * share) as u64, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            list.push(i);
+            if list.len() == 16 && tx.send(Batch::Chunks(job.clone(), std::mem::take(&mut list))).is_err() {
+                return gone();
+            }
+        }
+        if !list.is_empty() && tx.send(Batch::Chunks(job.clone(), list)).is_err() {
+            return gone();
+        }
+    }
+    for (c, n) in lost {
+        info.warnings.push(format!("{}: {} event log(s) hold no readable contents. Windows 8 and later leave files that are not part of the system out of restore points made on client versions; the other states of these logs were read", c, n));
+    }
+    Ok(Hunted { job, logs: names, format: f.format, facts: f.facts, notes: f.notes, health: f.health })
+}
+
+fn seen_insert(set: &mut std::collections::HashSet<[u8; 120]>, k: [u8; 120]) -> bool {
+    set.insert(k)
+}
+
+/// Statistics, remarks and the computer's identity, after the workers are done.
+fn hunt_summary(h: Hunted, file_idx: u32, info: &mut FileInfo, out: &mut Out) {
+    use crate::art::{hunt, Kind};
+    info.native = true;
+    info.format = h.format;
+    info.facts = h.facts;
+    evtx_summary(&h.logs, info, out);
+    info.warnings.extend(h.notes);
+    for l in &h.logs {
+        if let Some(n) = out.evtx_logs.get(&l.0).map(|p| p.unreadable).filter(|n| *n > 0) {
+            info.warnings.push(format!("{}: {} chunk(s) lie in an unreadable area of the image", l.0, n));
+            info.errors += n;
+        }
+    }
+    for x in &h.health {
+        let bad = x.bad_bytes.load(Ordering::Relaxed);
+        info.lost.extend(x.losses());
+        if bad > 0 {
+            info.lost.push(format!("{} in {} area(s) of the image could not be read (damaged, missing or failed its checksum) and counted as zeros; what lies there is missing from this report", human_bytes(bad), x.bad_areas.load(Ordering::Relaxed)));
+        }
+        info.warnings.extend(x.notes());
+    }
+    // remarks on files, failures first; a flood of equal ones is counted
+    out.art_notes.sort();
+    let mut by: std::collections::BTreeMap<(bool, String), Vec<usize>> = Default::default();
+    for (i, t, bad) in std::mem::take(&mut out.art_notes) {
+        by.entry((!bad, t)).or_default().push(i);
+    }
+    let mut stats = std::mem::take(&mut out.arts);
+    for ((ok, t), v) in by {
+        let first = &h.job.items[v[0]];
+        let more = if v.len() > 1 { format!(" (and {} more file(s))", v.len() - 1) } else { String::new() };
+        if ok {
+            if let Some(s) = stats.get_mut(&first.kind) {
+                if s.notes.len() < 6 {
+                    s.notes.push(format!("{}{}: {}", first.path, more, t));
+                }
+            }
+        } else {
+            info.errors += v.len() as u64;
+            if info.first_error.is_empty() {
+                info.first_error = format!("{}: {}", first.path, t);
+            }
+            info.warnings.push(format!("{}{}: {}", first.path, more, t));
+        }
+    }
+    // what was looked for, found or not
+    let mut rows: Vec<ArtStat> = Vec::new();
+    let mut add = |name: &str, s: Option<ArtStat>| {
+        let mut s = s.unwrap_or(ArtStat { first: NO_TS, last: NO_TS, ..Default::default() });
+        s.name = name.into();
+        match rows.iter_mut().find(|r| r.name == name) {
+            Some(r) => {
+                r.files += s.files;
+                r.bytes += s.bytes;
+                r.records += s.records;
+                r.failed += s.failed;
+                r.first = crate::rules::min_ts(r.first, s.first);
+                r.last = crate::rules::max_ts(r.last, s.last);
+                r.notes.extend(s.notes);
+            }
+            None => rows.push(s),
+        }
+    };
+    let mut ev = ArtStat { first: NO_TS, last: NO_TS, ..Default::default() };
+    for l in &info.logs {
+        ev.files += 1;
+        ev.bytes += l.size;
+        ev.records += l.records;
+        if l.records > 0 && l.min_ts != i64::MAX {
+            ev.first = crate::rules::min_ts(ev.first, l.min_ts);
+            ev.last = crate::rules::max_ts(ev.last, l.max_ts);
+        }
+    }
+    add(Kind::Evtx.label(), Some(ev));
+    for k in [
+        Kind::System, Kind::Software, Kind::Sam, Kind::NtUser, Kind::UsrClass, Kind::Amcache, Kind::Prefetch, Kind::Srum, Kind::Lnk, Kind::AutoDest, Kind::CustomDest, Kind::RdpFile, Kind::RdpCache, Kind::Task, Kind::Job,
+        Kind::PsHistory, Kind::PsTranscript, Kind::Usn, Kind::Name, Kind::Ual, Kind::UalNames, Kind::Timeline, Kind::Pca, Kind::FwLog, Kind::KnownHosts, Kind::AuthKeys, Kind::SshdLog, Kind::TvIn, Kind::TvOut, Kind::AnyDesk,
+        Kind::RustDesk, Kind::UltraViewer, Kind::ConnFile, Kind::DefenderLog, Kind::Recycled,
+    ] {
+        add(k.label(), stats.remove(&k));
+    }
+    info.arts = rows;
+    // the computer
+    let sys = hunt::main_hive(&h.job.items, Kind::System);
+    if let Some(net) = sys.and_then(|i| hunt::open_hive(i).ok()).as_ref().and_then(crate::regf::system_net) {
+        let cn = norm_host(&net.computer_name);
+        if !cn.is_empty() {
+            if out.host_counts.is_empty() {
+                info.warnings.retain(|w| !w.contains("distinct event-log computer names"));
+            }
+            let logs_say = out.host_counts.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|x| x.0.clone());
+            if let Some(l) = logs_say.filter(|l| *l != cn) {
+                info.warnings.push(format!("the registry names this computer {}, most event-log records name it {}: it was renamed, or logs of another computer are among the files", cn, l));
+            }
+            info.host = cn;
+            info.host_source = "computer name in the SYSTEM registry hive".into();
+        }
+        for (kind, ip, ts) in &net.addrs {
+            out.netcfg.push(NetCfg { host: String::new(), file: file_idx, ip: ip.clone(), kind, ts: if *ts == 0 { NO_TS } else { evtxfile::filetime_us(*ts) } });
+        }
+        if let Some((name, bias)) = &net.time_zone {
+            out.tzcfg.push(TzCfg { host: String::new(), file: file_idx, name: name.clone(), bias: *bias, source: "SYSTEM hive" });
+        }
+    } else if out.host_counts.is_empty() {
+        info.host = "UNKNOWN-HOST".into();
+        info.host_source = "no readable SYSTEM hive and no event logs; set the name with the host override".into();
+    }
+    // one fact, one finding: shadow copies repeat what the current state says
+    out.findings.sort_by_key(|f| f.ev.line);
+    let mut seen = std::collections::HashSet::new();
+    out.findings.retain(|f| f.ev.fact == 0 || seen.insert((f.ev.fact, f.rule, f.title.clone(), f.target.clone(), f.dst_host.clone(), f.dst_ip.clone())));
+    info.findings = out.findings.len() as u64;
+    // keep the paths evidence points to
+    let logs = h.job.base - 1;
+    let mut used: Vec<u64> = out.findings.iter().map(|f| f.ev.line).filter(|l| *l > logs).collect();
+    used.sort_unstable();
+    used.dedup();
+    for f in out.findings.iter_mut().filter(|f| f.ev.line > logs) {
+        f.ev.line = logs + 1 + used.binary_search(&f.ev.line).unwrap_or(0) as u64;
+    }
+    info.paths = used.iter().map(|l| h.job.items[(l - logs - 1) as usize].path.clone()).collect();
 }
 
 // ----- native EVTX -----
@@ -695,7 +1182,7 @@ fn read_evtx(path: &Path, tx: &std::sync::mpsc::SyncSender<Batch>, prog: &Progre
         if files.len() > 1 {
             prog.set_stage(&format!("Reading event logs {}/{}: {}", k + 1, files.len(), fname));
         }
-        let mut ef = match evtxfile::EvtxFile::open(f) {
+        let ef = match evtxfile::EvtxFile::open(f) {
             Ok(x) => x,
             Err(e) => {
                 info.errors += 1;
@@ -748,16 +1235,13 @@ fn read_evtx(path: &Path, tx: &std::sync::mpsc::SyncSender<Batch>, prog: &Progre
     Ok(0)
 }
 
-/// Per-log statistics and warnings for a native EVTX input.
-fn evtx_summary(path: &Path, info: &mut FileInfo, out: &Out) {
-    let files = evtx_paths(path);
-    info.format = if path.is_dir() { format!("Windows event logs (native EVTX, {} files)", files.len()) } else { Fmt::Evtx.name().to_string() };
+/// Per-log statistics and warnings for natively read event logs: (key, name to show, size).
+fn evtx_summary(files: &[(String, String, u64)], info: &mut FileInfo, out: &Out) {
     let (mut recovered, mut rec_logs, mut damaged) = (0u64, 0usize, Vec::new());
-    for f in &files {
-        let key = f.display().to_string();
-        let mut lp = out.evtx_logs.get(&key).cloned().unwrap_or_else(|| LogPart::new(&key));
-        lp.name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        lp.size = file_size(f);
+    for (key, name, size) in files {
+        let mut lp = out.evtx_logs.get(key).cloned().unwrap_or_else(|| LogPart::new(key));
+        lp.name = name.clone();
+        lp.size = *size;
         if lp.recovered > 0 {
             recovered += lp.recovered;
             rec_logs += 1;

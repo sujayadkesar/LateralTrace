@@ -495,6 +495,11 @@ pub fn icontains(hay: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// Last part of a Windows or POSIX path.
+pub fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// Basename of a Windows or POSIX path, lower-cased.
 pub fn base_lower(path: &str) -> String {
     let p = path.trim().trim_matches('"');
@@ -511,6 +516,23 @@ pub fn truncate(s: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…", &s[..end])
+}
+
+/// Whether a file can be written there; tried before a long run, not after it.
+pub fn can_write(p: &std::path::Path) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    let fail = |e: std::io::Error| format!("The report cannot be written to {}: {}. Choose another place for it.", p.display(), e);
+    if p.is_dir() {
+        return Err(format!("{} is a folder; give the report a file name.", p.display()));
+    }
+    if p.exists() {
+        return OpenOptions::new().append(true).open(p).map(|_| ()).map_err(fail);
+    }
+    if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d).map_err(fail)?;
+    }
+    OpenOptions::new().write(true).create_new(true).open(p).map_err(fail)?;
+    std::fs::remove_file(p).map_err(fail)
 }
 
 pub fn file_size(path: &std::path::Path) -> u64 {

@@ -1,4 +1,4 @@
-//! LateralTrace — remote access & lateral movement analyzer for plaso timelines and Windows event logs.
+//! LateralTrace — remote access & lateral movement analyzer for disk images, plaso timelines and Windows event logs.
 //!
 //! One self-contained executable:
 //!   * no arguments (or double-click)  -> Win32 GUI
@@ -7,17 +7,22 @@
 //! The analysis is deterministic: identical inputs always produce the same
 //! findings, ids, chains and report.
 
+mod art;
 mod correlate;
+mod disk;
 mod evtx;
 mod evtxfile;
 #[cfg(windows)]
 mod gui;
+mod imgcmd;
 mod input;
 mod kb;
 mod model;
 mod regf;
 mod report;
+mod cor_art;
 mod rules;
+mod rules_art;
 mod sqlite;
 mod story;
 mod tz;
@@ -56,6 +61,8 @@ pub struct RunResult {
     pub chains: usize,
     pub seconds: f64,
     pub summary: Vec<String>,
+    /// inputs with evidence that could not be read at all
+    pub incomplete: usize,
 }
 
 fn now_us() -> i64 {
@@ -87,7 +94,18 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
     prog.set_stage("Collecting input files");
     let files = input::expand_inputs(&cfg.inputs);
     if files.is_empty() {
-        return Err("No input files found (expected psort dynamic/l2tcsv CSV, json_line JSONL, .plaso storage files or Windows .evtx event logs).".into());
+        return Err("No input found (expected a disk image, a collected folder, Windows .evtx event logs, or plaso output: .plaso, json_line, dynamic or l2tcsv CSV).".into());
+    }
+    for o in std::iter::once(&cfg.output).chain(&cfg.json_out) {
+        if let Ok(c) = o.canonicalize() {
+            if files.iter().any(|f| f.canonicalize().is_ok_and(|f| f == c)) {
+                return Err(format!("{} is one of the inputs; the report must not overwrite evidence.", o.display()));
+            }
+        }
+        if o.is_file() && matches!(disk::sniff(o), Some(Ok(_))) {
+            return Err(format!("{} is a disk image; the report must not overwrite evidence.", o.display()));
+        }
+        util::can_write(o)?;
     }
     let total: u64 = files.iter().map(|p| input::input_size(p)).sum();
     prog.bytes_total.store(total.max(1), Ordering::Relaxed);
@@ -130,6 +148,17 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
         if !info.first_error.is_empty() {
             prog.log(format!("  first error: {}", info.first_error));
         }
+        for w in &info.lost {
+            prog.log(format!("  evidence is missing: {}", w));
+        }
+        for w in info.warnings.iter().take(3) {
+            prog.log(format!("  note: {}", w));
+        }
+        if info.warnings.len() > 3 {
+            prog.log(format!("  {} more remarks on this input in the report under Sources & method", info.warnings.len() - 3));
+        }
+        let lost = info.lost.clone();
+        info.warnings.splice(0..0, lost);
         infos.push(info);
         all.merge(out);
     }
@@ -146,7 +175,9 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
     if std::env::var_os("LT_PROFILE").is_some() {
         eprintln!("[profile] reading total {:.2} s", t0.elapsed().as_secs_f64());
     }
-    let a = correlate::correlate(infos, all, &opts);
+    let mut a = correlate::correlate(infos, all, &opts);
+    let lost: Vec<String> = a.files.iter().flat_map(|f| f.lost.iter().map(|l| format!("{}: evidence is missing: {}", util::base_name(&f.path), l))).collect();
+    a.warnings.splice(0..0, lost);
     if std::env::var_os("LT_PROFILE").is_some() {
         eprintln!("[profile] correlate total {:.2} s", t_cor.elapsed().as_secs_f64());
     }
@@ -225,10 +256,11 @@ pub fn run_analysis(cfg: &RunConfig, prog: &Arc<input::Progress>) -> Result<RunR
         chains: a.chains.len(),
         seconds: t0.elapsed().as_secs_f64(),
         summary,
+        incomplete: a.files.iter().filter(|f| !f.lost.is_empty()).count(),
     })
 }
 
-const HELP: &str = "LateralTrace - remote access & lateral movement analyzer for plaso timelines and Windows event logs
+const HELP: &str = "LateralTrace - remote access & lateral movement analyzer for disk images, plaso timelines and Windows event logs
 
 USAGE
   LateralTrace.exe                       start the graphical interface
@@ -237,8 +269,25 @@ USAGE
   LateralTrace.exe evtx-xml <file.evtx>  print every record of an event log as XML, one per line,
                                          as the native reader renders it (recovered records are
                                          prefixed with <!-- recovered -->)
+  LateralTrace.exe image-info <image>    show the container, partitions and volumes of an image
+  LateralTrace.exe image-verify <image>  read the whole image and compare it with its stored hashes
+  LateralTrace.exe artifacts <input> [--save <empty folder>]
+                                         print every record read from the artifacts of an image or
+                                         a collected folder as JSON lines; --save also copies the
+                                         artifact files themselves out of the image
 
 INPUTS
+  Disk images: E01/Ex01 (all segments), raw/dd/img (also split as .001, .002 ...),
+  VHD, VHDX, VMDK, VDI and QCOW2. Give the first file; nothing is mounted and the
+  image is only read. NTFS volumes are searched for event logs, registry hives,
+  prefetch, SRUM, jump lists, .rdp files, the RDP bitmap cache and about twenty
+  more kinds of artifacts, in volume shadow copies too. A damaged or incomplete
+  image is read as far as possible and the gaps are reported.
+
+  Collected folders: a copy of a system drive (KAPE, Velociraptor, CyLR ...) or
+  loose artifact files (NTUSER.DAT, SRUDB.dat, *.pf ...) are read the same way.
+
+  Timelines and logs:
   psort dynamic CSV, psort l2tcsv, psort json_line (JSONL) and .plaso storage
   files, and Windows event logs (.evtx) read natively, without plaso: give a
   winevt\\Logs folder (or a single .evtx). Each folder that holds .evtx files is
@@ -416,6 +465,15 @@ fn main() {
     if args[1] == "evtx-xml" {
         std::process::exit(evtx_xml(&args[2..]));
     }
+    if args[1] == "artifacts" {
+        std::process::exit(imgcmd::artifacts(&args[2..]));
+    }
+    if args[1] == "artifact-dump" {
+        std::process::exit(imgcmd::dump(&args[2..]));
+    }
+    if args[1].starts_with("image-") {
+        std::process::exit(imgcmd::run(&args[1], &args[2..]));
+    }
     std::process::exit(cli(args));
 }
 
@@ -427,7 +485,7 @@ fn evtx_xml(args: &[String]) -> i32 {
         eprintln!("usage: LateralTrace.exe evtx-xml <file.evtx>");
         return 2;
     };
-    let mut f = match evtxfile::EvtxFile::open(std::path::Path::new(path)) {
+    let f = match evtxfile::EvtxFile::open(std::path::Path::new(path)) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{}: {}", path, e);

@@ -47,6 +47,7 @@ const ID_CANCEL: i32 = 110;
 const ID_OPEN: i32 = 111;
 const ID_LOG: i32 = 114;
 const ID_ADDE: i32 = 115;
+const ID_ADDI: i32 = 116;
 
 const WM_DONE: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -104,12 +105,14 @@ const TEAL: C = C(20, 184, 166);
 const BLUE: C = C(59, 130, 246);
 const VIOLET: C = C(168, 85, 247);
 const SLATE: C = C(148, 163, 184);
+const ROSE: C = C(244, 114, 182);
 const WHITE: C = C(255, 255, 255);
 
 // Segoe Fluent Icons / Segoe MDL2 Assets code points
 const G_ADD: u16 = 0xE710;
 const G_FOLDER: u16 = 0xE8B7;
 const G_LIST: u16 = 0xE8FD;
+const G_DISK: u16 = 0xEDA2;
 const G_DELETE: u16 = 0xE74D;
 const G_CLEAR: u16 = 0xE75C;
 const G_PLAY: u16 = 0xE768;
@@ -140,6 +143,7 @@ struct Ctl {
     addf: isize,
     addd: isize,
     adde: isize,
+    addi: isize,
     rem: isize,
     clr: isize,
     case: isize,
@@ -400,6 +404,11 @@ unsafe fn fill(dc: HDC, r: RECT, c: C) {
     let b = CreateSolidBrush(c.cr());
     FillRect(dc, &r, b);
     DeleteObject(b as HGDIOBJ);
+}
+
+/// The first of these texts that fits the width (the last one when none does).
+unsafe fn fitting<'a>(dc: HDC, options: &[&'a str], font: isize, width: i32) -> &'a str {
+    options.iter().find(|t| text_w(dc, t, font) <= width).or(options.last()).copied().unwrap_or("")
 }
 
 unsafe fn text_w(dc: HDC, s: &str, font: isize) -> i32 {
@@ -839,7 +848,20 @@ fn describe(p: &str) -> Item {
                 bytes,
             };
         }
+        if crate::input::is_system_root(pb) {
+            let host = host_of_logs(pb).unwrap_or(name);
+            return Item { badge: "SYSTEM", color: ROSE, name: format!("{}  \u{00b7}  collected system files", host), sub: p.to_string(), info: "one computer".into(), bytes: 0 };
+        }
         return Item { badge: "FOLDER", color: SLATE, name, sub: parent, info: "everything inside".into(), bytes: 0 };
+    }
+    // images by their content; later segments of a set count as part of it
+    match crate::disk::sniff(pb) {
+        Some(Ok(k)) => {
+            let bytes = crate::disk::stored_size(pb, k);
+            return Item { badge: "IMAGE", color: ROSE, name, sub: parent, info: format!("{}  \u{00b7}  {}", k.short(), human(bytes)), bytes };
+        }
+        Some(Err(_)) => return Item { badge: "IMAGE", color: SLATE, name, sub: parent, info: "not supported, see the log".into(), bytes: 0 },
+        None => {}
     }
     let ext = pb.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let (badge, color) = match ext.as_str() {
@@ -947,14 +969,14 @@ unsafe fn paint_empty(dc: HDC, rc: RECT, enabled: bool) {
     let mid = (rc.top + rc.bottom) / 2;
     let (w, hh) = (rc.right, rc.bottom);
     let tall = hh > sc(150);
-    let y0 = if tall { mid - sc(30) } else { mid - sc(18) };
+    let y0 = if tall { mid - sc(16) } else { mid - sc(36) };
     if tall && f.icon_big != 0 {
         text(dc, &glyph(G_UPLOAD), rect(0, y0 - sc(44), w, y0), f.icon_big, if enabled { ACCENT_HI } else { FAINT }, LINE | DT_CENTER);
     }
-    text(dc, "Drop evidence here, or click to choose files", rect(sc(10), y0, w - sc(10), y0 + sc(26)), f.h2, TEXT, LINE | DT_CENTER | DT_END_ELLIPSIS);
+    text(dc, "Drop a disk image, files or folders here, or click to choose", rect(sc(10), y0, w - sc(10), y0 + sc(26)), f.h2, TEXT, LINE | DT_CENTER | DT_END_ELLIPSIS);
     text(
         dc,
-        "Plaso timelines (.plaso, psort CSV, l2tcsv, JSON lines), Windows event logs (.evtx), or whole folders",
+        "Disk images (E01, Ex01, raw, VHD(X), VMDK, VDI, QCOW2), plaso timelines, Windows event logs, or collected folders",
         rect(sc(10), y0 + sc(28), w - sc(10), y0 + sc(50)),
         f.small,
         DIM,
@@ -962,7 +984,7 @@ unsafe fn paint_empty(dc: HDC, rc: RECT, enabled: bool) {
     );
     text(
         dc,
-        "Event logs: choose a winevt\\Logs folder or a triage collection; each folder of .evtx files is one host",
+        "An image needs no mounting: event logs, registry, prefetch, SRUM, jump lists and RDP traces are read from it",
         rect(sc(10), y0 + sc(50), w - sc(10), y0 + sc(72)),
         f.small,
         FAINT,
@@ -1048,7 +1070,11 @@ fn add_paths(paths: Vec<String>) {
     let mut existing: std::collections::HashSet<String> = list_items().into_iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut first: Option<String> = None;
     for p in paths {
-        let p = p.trim().trim_matches('"').to_string();
+        let mut p = p.trim().trim_matches('"').to_string();
+        // all segments of an image were picked: the first one stands for the set
+        if let Some(f) = crate::disk::first_segment(Path::new(&p)) {
+            p = f.display().to_string();
+        }
         if p.is_empty() || !existing.insert(p.to_ascii_lowercase()) {
             continue;
         }
@@ -1088,7 +1114,7 @@ fn update_buttons() {
         EnableWindow(h(c.open), (!running && has_report) as i32);
         EnableWindow(h(c.rem), (!running && has) as i32);
         EnableWindow(h(c.clr), (!running && has) as i32);
-        for x in [c.addf, c.addd, c.adde, c.case, c.out, c.browse, c.list] {
+        for x in [c.addi, c.addf, c.addd, c.adde, c.case, c.out, c.browse, c.list] {
             EnableWindow(h(x), (!running) as i32);
         }
     }
@@ -1096,17 +1122,23 @@ fn update_buttons() {
 
 // ---------------------------------------------------------------- pickers
 
-unsafe fn pick_files(owner: HWND) -> Vec<String> {
+unsafe fn pick_files(owner: HWND, images: bool) -> Vec<String> {
     let mut buf = vec![0u16; 65536];
-    let filter: Vec<u16> = "Plaso timelines and event logs (*.csv;*.jsonl;*.json;*.plaso;*.evtx)\0*.csv;*.jsonl;*.json;*.plaso;*.txt;*.tsv;*.evtx\0Windows event logs (*.evtx)\0*.evtx\0All files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title = wz("Add plaso timelines (.plaso, psort CSV, l2tcsv, JSON lines) or Windows event logs (.evtx)");
+    const IMAGES: &str = "*.e01;*.ex01;*.dd;*.raw;*.img;*.001;*.vhd;*.vhdx;*.vmdk;*.vdi;*.qcow2";
+    const LINES: &str = "*.csv;*.jsonl;*.json;*.plaso;*.txt;*.tsv";
+    let filter: Vec<u16> = format!(
+        "All supported evidence\0{i};{l};*.evtx;*.dat;*.hve;*.pf\0Disk images (E01, Ex01, raw, VHD, VHDX, VMDK, VDI, QCOW2)\0{i}\0Plaso timelines (.plaso, CSV, JSON lines)\0{l}\0Windows event logs (*.evtx)\0*.evtx\0All files (*.*)\0*.*\0\0",
+        i = IMAGES,
+        l = LINES
+    )
+    .encode_utf16()
+    .collect();
+    let title = wz(if images { "Add disk images: choose the first file of each image (for example DISK.E01)" } else { "Add evidence: disk images, plaso timelines, Windows event logs or single artifact files" });
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
     ofn.lpstrFilter = filter.as_ptr();
-    ofn.nFilterIndex = 1;
+    ofn.nFilterIndex = if images { 2 } else { 1 };
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
@@ -1274,7 +1306,7 @@ fn layout() {
         let bh = sc(34);
         let by = l.c1.top + (hr - bh) / 2 + sc(2);
         let mut x = l.c1.right - pad;
-        for (b, bw) in [(c.adde, 124), (c.addd, 118), (c.addf, 112)] {
+        for (b, bw) in [(c.adde, 124), (c.addd, 118), (c.addf, 112), (c.addi, 124)] {
             let bw = sc(bw);
             mv(b, rect(x - bw, by, x, by + bh));
             x -= bw + sc(8);
@@ -1328,6 +1360,7 @@ fn layout() {
     }
 }
 
+/// `hint`: variants of the grey remark separated by `|`, longest first; the first that fits is drawn.
 unsafe fn card(dc: HDC, r: RECT, n: u32, title: &str, hint: &str, hint_right: i32) {
     let f = fonts();
     rrect(dc, r, sc(14), Some(CARD.argb(255)), Some((CARD_LINE.argb(255), 1.0)), false);
@@ -1341,6 +1374,7 @@ unsafe fn card(dc: HDC, r: RECT, n: u32, title: &str, hint: &str, hint_right: i3
     let tx = cr.right + sc(12);
     let tw = text_w(dc, title, f.h2);
     text(dc, title, rect(tx, r.top, tx + tw + sc(2), r.top + hr + sc(4)), f.h2, TEXT, LINE);
+    let hint = fitting(dc, &hint.split('|').collect::<Vec<_>>(), f.small, hint_right - tx - tw - sc(14));
     if !hint.is_empty() && hint_right > tx + tw + sc(40) {
         text(dc, hint, rect(tx + tw + sc(14), r.top, hint_right, r.top + hr + sc(4)), f.small, FAINT, LINE | DT_END_ELLIPSIS);
     }
@@ -1402,9 +1436,19 @@ unsafe fn paint(hwnd: HWND) {
         let (st, stc) = UI.with(|u| status_text(&u.borrow()));
         let pw = text_w(dc, &st, f.body_b) + sc(44);
         let pr = rect(l.pill.right - pw, l.pill.top, l.pill.right, l.pill.bottom);
+        let sub = fitting(
+            dc,
+            &[
+                "Remote access and lateral movement analysis of disk images, plaso timelines and event logs  \u{00b7}  runs offline",
+                "Remote access and lateral movement analysis of disk images, plaso timelines and event logs",
+                "Remote access and lateral movement analysis",
+            ],
+            f.small,
+            pr.left - sc(16) - tx,
+        );
         text(
             dc,
-            "Remote access and lateral movement analysis of plaso timelines and Windows event logs  \u{00b7}  runs offline",
+            sub,
             rect(tx, sc(45), pr.left - sc(16), sc(66)),
             f.small,
             DIM,
@@ -1417,7 +1461,7 @@ unsafe fn paint(hwnd: HWND) {
         text(dc, &st, rect(pr.left + sc(28), pr.top, pr.right - sc(12), pr.bottom), f.body_b, stc.mix(WHITE, 0.25), LINE);
 
         // 1 Evidence
-        card(dc, l.c1, 1, "Evidence", "Drag and drop files or folders anywhere on this window", l.hint1);
+        card(dc, l.c1, 1, "Evidence", "Drag and drop images, files or folders anywhere on this window|Drop images, files or folders anywhere|or drag and drop|", l.hint1);
         rrect(dc, l.list_f, sc(10), Some(FIELD.argb(255)), Some((FIELD_LINE.argb(255), 1.0)), false);
         let items = list_items();
         let total: u64 = items.iter().map(|p| item_of(p).bytes).sum();
@@ -1485,6 +1529,7 @@ unsafe fn create_controls(hwnd: HWND) {
     let icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, sc(46), sc(46), 0);
     APP_ICON.with(|x| x.set(icon as isize));
     let f = fonts();
+    c.addi = button(hwnd, "Disk image", ID_ADDI, Kind::Secondary, G_DISK, CARD);
     c.addf = button(hwnd, "Add files", ID_ADDF, Kind::Secondary, G_ADD, CARD);
     c.addd = button(hwnd, "Add folder", ID_ADDD, Kind::Secondary, G_FOLDER, CARD);
     c.adde = button(hwnd, "Event logs", ID_ADDE, Kind::Secondary, G_LIST, CARD);
@@ -1517,7 +1562,7 @@ unsafe fn create_controls(hwnd: HWND) {
     DragAcceptFiles(hwnd, 1);
     layout();
     append_log(&format!(
-        "LateralTrace {} - deterministic remote access & lateral movement analysis of plaso timelines and Windows event logs.",
+        "LateralTrace {} - remote access and lateral movement analysis of disk images, timelines and event logs.",
         crate::VERSION
     ));
     append_log("Everything runs locally; the report is a single offline HTML file.");
@@ -1546,6 +1591,16 @@ fn start_run() {
     let mut outp = PathBuf::from(&out);
     if outp.extension().is_none() {
         outp.set_extension("html");
+    }
+    // evidence is often on read-only media: the suggested place then moves to Documents
+    if !OUT_USER_SET.with(|x| x.get()) && crate::util::can_write(&outp).is_err() {
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let alt = PathBuf::from(home).join("Documents").join(outp.file_name().unwrap_or_default());
+            append_log(&format!("The folder of the evidence is not writable; the report goes to {}", alt.display()));
+            set_text(c.out, &alt.display().to_string());
+            OUT_USER_SET.with(|x| x.set(false));
+            outp = alt;
+        }
     }
     let cfg = RunConfig {
         inputs: items.iter().map(PathBuf::from).collect(),
@@ -1667,13 +1722,21 @@ fn finish_run() {
                 r.edges,
                 r.chains
             ));
+            if r.incomplete > 0 {
+                append_log(&format!("Note: evidence is missing in {} input(s); see the lines \"evidence is missing\" above and Sources & method in the report.", r.incomplete));
+            }
             append_log(&format!("Report: {}", r.output.display()));
             UI.with(|u| {
                 let mut u = u.borrow_mut();
                 u.st = St::Done;
                 u.pos = 1000;
                 u.took = took;
-                u.stage = format!("{} findings ({} high/critical)  \u{00b7}  {}", group(r.findings as u64), group(r.high as u64), r.output.display());
+                let gap = match r.incomplete {
+                    0 => String::new(),
+                    1 => "1 input is incomplete, see Activity  \u{00b7}  ".into(),
+                    n => format!("{} inputs are incomplete, see Activity  \u{00b7}  ", n),
+                };
+                u.stage = format!("{}{} findings ({} high/critical)  \u{00b7}  {}", gap, group(r.findings as u64), group(r.high as u64), r.output.display());
             });
             LAST_REPORT.with(|l| *l.borrow_mut() = Some(r.output.clone()));
             update_buttons();
@@ -1681,8 +1744,12 @@ fn finish_run() {
                 InvalidateRect(h(c.main), std::ptr::null(), 0);
             }
             let msg = format!(
-                "Analysis complete.\n\n{} findings ({} high/critical), {} lateral-movement edges, {} pivot chains.\n\nOpen the report now?",
-                r.findings, r.high, r.edges, r.chains
+                "Analysis complete.\n\n{} findings ({} high/critical), {} lateral-movement edges, {} pivot chains.{}\n\nOpen the report now?",
+                r.findings,
+                r.high,
+                r.edges,
+                r.chains,
+                if r.incomplete > 0 { format!("\n\nEvidence is missing in {} input(s); the report and the activity list say what.", r.incomplete) } else { String::new() }
             );
             unsafe {
                 if MessageBoxW(h(c.main), wz(&msg).as_ptr(), wz("LateralTrace").as_ptr(), MB_YESNO | MB_ICONINFORMATION) == IDYES {
@@ -1725,8 +1792,8 @@ unsafe fn on_command(hwnd: HWND, id: i32, code: u32) {
     let c = ctl();
     let running = RUNNING.with(|r| r.get());
     match id {
-        ID_ADDF if !running => {
-            let f = pick_files(hwnd);
+        ID_ADDF | ID_ADDI if !running => {
+            let f = pick_files(hwnd, id == ID_ADDI);
             add_paths(f);
         }
         ID_ADDD if !running => {

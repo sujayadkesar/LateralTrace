@@ -151,6 +151,39 @@ fn build_json_with(a: &Analysis, meta: &Meta, findings: bool) -> String {
         j.ki("errors", f.errors as i64).ks("first_error", &f.first_error).key("sec").float(f.seconds);
         j.ks("host", &f.host).ks("host_source", &f.host_source).ki("min", f.min_ts).ki("max", f.max_ts);
         j.str_arr("warnings", &f.warnings);
+        if !f.lost.is_empty() {
+            j.str_arr("lost", &f.lost);
+        }
+        if f.native {
+            // read without plaso from a disk image or from collected files
+            j.ks("kind", if f.format.starts_with("disk image") { "image" } else { "files" });
+        } else if !f.logs.is_empty() {
+            j.ks("kind", "evtx");
+        }
+        if !f.paths.is_empty() {
+            j.str_arr("paths", &f.paths);
+        }
+        if !f.facts.is_empty() {
+            j.key("facts").arr();
+            for (k, v) in &f.facts {
+                j.arr().str(k).str(v).end_arr();
+            }
+            j.end_arr();
+        }
+        if !f.arts.is_empty() {
+            // [kind, files, size, records, unreadable files, first, last, [notes]]
+            j.key("arts").arr();
+            for s in &f.arts {
+                j.arr().str(&s.name).int(s.files as i64).int(s.bytes as i64).int(s.records as i64).int(s.failed as i64);
+                j.int(if s.first == NO_TS { 0 } else { s.first }).int(if s.last == NO_TS { 0 } else { s.last });
+                j.arr();
+                for n in &s.notes {
+                    j.str(n);
+                }
+                j.end_arr().end_arr();
+            }
+            j.end_arr();
+        }
         if !f.logs.is_empty() {
             // [name, size, records, recovered, damaged records, damaged chunks, first, last]
             j.key("logs").arr();
@@ -179,7 +212,10 @@ fn build_json_with(a: &Analysis, meta: &Meta, findings: bool) -> String {
     for e in &a.edges {
         j.obj();
         j.ki("id", e.id as i64).ks("s", &e.src).ks("t", &e.dst).ks("m", e.method).ki("ok", e.n_ok as i64).ki("fail", e.n_fail as i64).ki("oth", e.n_other as i64);
-        j.ki("first", e.first).ki("last", e.last).ki("sev", e.sev as i64).kb("inf", e.inferred_only);
+        j.ki("first", e.first).ki("last", e.last).ki("sev", e.sev as i64).kb("inf", e.inferred_only || e.saved_only);
+        if e.saved_only {
+            j.kb("cfg", true);
+        }
         j.key("users").arr();
         for (u, n) in e.users.iter().take(50) {
             j.arr().str(u).int(*n as i64).end_arr();
@@ -321,6 +357,9 @@ fn build_json_with(a: &Analysis, meta: &Meta, findings: bool) -> String {
     j.int_arr("key", &key);
     if let Some((id, label)) = a.first_access {
         j.key("first").obj().ki("id", id as i64).ks("label", label).end_obj();
+    }
+    if let Some((x, y, n, of)) = a.peak {
+        j.key("peak").arr().int(x).int(y).int(n as i64).int(of as i64).end_arr();
     }
     j.str_arr("warnings", &a.warnings);
     j.key("caps").arr();

@@ -36,6 +36,14 @@ pub struct Out {
     pub ts_outliers: u64,
     /// per-file statistics of natively read .evtx files
     pub evtx_logs: HashMap<String, LogPart>,
+    /// images and folders: statistics per kind of artifact
+    pub arts: std::collections::BTreeMap<crate::art::Kind, ArtStat>,
+    /// images and folders: when Windows was installed (input, time, version)
+    pub os_install: Vec<(u32, i64, String)>,
+    /// address and name pairs from User Access Logging's DNS table
+    pub dns: Vec<(String, String)>,
+    /// remarks on single files: (item number, text, is it a failure)
+    pub art_notes: Vec<(usize, String, bool)>,
 }
 
 impl Out {
@@ -60,6 +68,18 @@ impl Out {
         for (k, v) in o.evtx_logs {
             self.evtx_logs.entry(k.clone()).or_insert_with(|| LogPart::new(&k)).merge(&v);
         }
+        for (k, v) in o.arts {
+            let e = self.arts.entry(k).or_default();
+            e.files += v.files;
+            e.bytes += v.bytes;
+            e.records += v.records;
+            e.failed += v.failed;
+            e.first = min_ts(e.first, v.first);
+            e.last = max_ts(e.last, v.last);
+        }
+        self.art_notes.extend(o.art_notes);
+        self.os_install.extend(o.os_install);
+        self.dns.extend(o.dns);
         for (k, v) in o.sys_host_counts {
             *self.sys_host_counts.entry(k).or_insert(0) += v;
         }
@@ -149,7 +169,8 @@ pub struct Engine {
     cmd: Vec<CmdRule>,
     cmd_set: RegexSet,
     re_ssh: Vec<(Regex, SshKind)>,
-    re_unc: Regex,
+    pub(crate) re_unc: Regex,
+    re_mstsc: Regex,
     re_mru: Regex,
     re_putty: Regex,
     re_imagepath: Regex,
@@ -187,7 +208,7 @@ const SHELLS: &[&str] = &[
     "reg.exe", "sc.exe", "schtasks.exe", "wmic.exe", "nltest.exe", "ipconfig.exe", "systeminfo.exe", "tasklist.exe", "hostname.exe", "quser.exe", "query.exe", "ntdsutil.exe", "vssadmin.exe",
 ];
 
-fn port_service(p: u32) -> Option<(&'static str, &'static str)> {
+pub(crate) fn port_service(p: u32) -> Option<(&'static str, &'static str)> {
     // (label, method)
     Some(match p {
         3389 => ("RDP", "RDP"),
@@ -300,6 +321,7 @@ impl Engine {
             re_imagepath: Regex::new(r"(?i)image ?path:\s*(?:\[REG_\w+\]\s*)?(.*?)(?:\s+(?:Error ?control|Object ?name|Start|Type|Display ?name|Description|Service ?dll|Group|Tag|Required ?privileges|Failure ?actions|DependOnService|LaunchProtected)\s*:|\]?$)").unwrap(),
             re_regdword: Regex::new(r"(?i)\b(fDenyTSConnections|PortNumber|UserAuthentication|DisableRestrictedAdmin|LocalAccountTokenFilterPolicy|UseLogonCredential|SecurityLayer|fAllowToGetHelp|Start)\s*:\s*(?:\[REG_\w+\]\s*)?(\d+)").unwrap(),
             re_fw: Regex::new(r"(?i)\b(ALLOW|DROP)\b.*?\b(TCP|UDP)\b.*?(SEND|RECEIVE)?.*?From:\s*([0-9a-fA-F.:]+?)\s*:\s*(\d+)\s*>\s*([0-9a-fA-F.:]+?)\s*:\s*(\d+)").unwrap(),
+            re_mstsc: Regex::new(r#"(?i)(?:^|\s)/v:\s*"?([A-Za-z0-9_\[][A-Za-z0-9_.:\-\[\]]*)"#).unwrap(),
             re_url: Regex::new(r#"(?i)https?://[^\s"'<>|]+"#).unwrap(),
             re_ip: Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap(),
             re_mount: Regex::new(r"(?i)##([A-Za-z0-9_.\-]+)#([^\]\\\s]+)").unwrap(),
@@ -317,7 +339,7 @@ impl Engine {
         self.ac_json.is_match(b)
     }
 
-    fn mk(&self, rec: &Rec, e: Option<&Evtx>, cat: Cat, rule: &'static str, title: impl Into<String>, sev: u8, dir: Dir) -> Finding {
+    pub(crate) fn mk(&self, rec: &Rec, e: Option<&Evtx>, cat: Cat, rule: &'static str, title: impl Into<String>, sev: u8, dir: Dir) -> Finding {
         let mut f = Finding::new(cat, rule, title, sev, dir);
         f.ts = rec.ts;
         f.ev = rec.evidence();
@@ -331,6 +353,9 @@ impl Engine {
         }
         if f.host.is_empty() {
             f.host_from_file = true;
+        }
+        if matches!(rec.raw_src, crate::input::RawSrc::Native(_)) && rec.attr("deleted").is_some() {
+            f.reason("The file has been deleted; this comes from its entry in the file table");
         }
         f
     }
@@ -598,7 +623,9 @@ impl Engine {
             if matches!(e.eid, 2004 | 2005 | 2097 | 2099) {
                 let j = e.joined();
                 let l = j.to_ascii_lowercase();
-                let remote = ["3389", "5985", "5986", "remote desktop", "winrm", "openssh", "anydesk", "teamviewer", "screenconnect", "vnc", "ngrok"].iter().any(|k| l.contains(k));
+                // ports are whole values: "2147483647" and GUIDs contain such digits by chance
+                let ports = l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "3389" | "5985" | "5986"));
+                let remote = ports || ["remote desktop", "winrm", "openssh", "anydesk", "teamviewer", "screenconnect", "ngrok"].iter().any(|k| l.contains(k)) || l.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w.ends_with("vnc"));
                 if remote {
                     let mut f = self.mk(rec, Some(e), Cat::Evasion, "CMD", "Firewall rule added/modified for remote access", SEV_MED, Dir::Local).mitre(&["T1562.004"]);
                     f.detail = truncate(&j, 600);
@@ -608,7 +635,7 @@ impl Engine {
         }
     }
 
-    fn external_bump(&self, f: &mut Finding) {
+    pub(crate) fn external_bump(&self, f: &mut Finding) {
         if is_external_ip(&f.src_ip) && f.dir == Dir::In {
             f.bump(SEV_HIGH);
             f.reason("Source is a public (internet) IP address");
@@ -1746,15 +1773,19 @@ impl Engine {
         self.cmd_rules(rec, e, &text, image, user, lid, out);
     }
 
-    fn tool_finding(&self, rec: &Rec, e: Option<&Evtx>, t: &Tool, artifact: &str, path: &str, out: &mut Out) {
+    pub(crate) fn tool_finding(&self, rec: &Rec, e: Option<&Evtx>, t: &Tool, artifact: &str, path: &str, out: &mut Out) {
         let mut f = self.mk(rec, e, t.cat, "EXEC-ART", format!("{} — {} evidence", t.name, artifact), t.sev, t.dir).mitre(t.mitre);
         f.process = path.to_string();
         f.target = t.name.to_string();
         if t.dir == Dir::In && !t.method.is_empty() {
             f.method = t.method;
         }
-        f.agg_key = format!("tool|{}|{}|{}", t.exe, artifact, path.to_ascii_lowercase());
+        f.user = self.rec_user(rec);
+        f.agg_key = format!("tool|{}|{}|{}|{}", t.exe, artifact, path.to_ascii_lowercase(), f.user.to_ascii_lowercase());
         f.tag("tool");
+        if t.exe == "rdpclip.exe" || t.exe == "tstheme.exe" {
+            f.tag("rdp-in");
+        }
         out.findings.push(f);
     }
 
@@ -1965,12 +1996,19 @@ impl Engine {
     // =====================================================================
 
     fn artifact_rules(&self, rec: &Rec, out: &mut Out) {
+        if self.native_rules(rec, out) {
+            return;
+        }
         let dt = rec.data_type.to_ascii_lowercase();
-        let pc = rec.parser.to_ascii_lowercase();
-        let sl = rec.source_long.to_ascii_lowercase();
+        // the native reader's record types are exact; timelines need the parser and source too
+        let native = matches!(rec.raw_src, crate::input::RawSrc::Native(_));
+        let pc = if native { String::new() } else { rec.parser.to_ascii_lowercase() };
+        let sl = if native { String::new() } else { rec.source_long.to_ascii_lowercase() };
         let msg = rec.message.as_str();
         let any = |keys: &[&str]| keys.iter().any(|k| dt.contains(k) || pc.contains(k) || sl.contains(k));
 
+        // registry values that record programs, not settings
+        let ran = ["appcompatcache", "amcache", "bam", "userassist", "programscache", "featureusage", "recentapps", "pca_store", "lastvisited", "muicache"];
         if any(&["utmp", "wtmp", "btmp"]) {
             self.utmp(rec, out);
         } else if dt.starts_with("syslog") || dt.starts_with("systemd") || any(&["syslog", "systemd", "journal", "selinux", "auth.log"]) {
@@ -1991,12 +2029,12 @@ impl Engine {
             self.fw_log(rec, out);
         } else if any(&["powershell"]) {
             self.cmd_rules(rec, None, msg, "", &rec.username, 0, out);
-        } else if dt.starts_with("windows:registry") && !any(&["appcompatcache", "amcache", "bam", "userassist", "programscache"]) || (pc.contains("winreg") && !any(&["appcompatcache", "amcache", "bam", "userassist", "programscache"])) || sl.contains("registry key") && !any(&["appcompatcache", "amcache", "bam", "userassist"]) {
+        } else if (dt.starts_with("windows:registry") || pc.contains("winreg") || sl.contains("registry key")) && !any(&ran) {
             self.registry_text(rec, None, msg, out);
-        } else if any(&["prefetch", "amcache", "appcompatcache", "shimcache", "bam", "userassist", "srum", "pca", "lnk", "olecf", "destinations", "jump", "programscache", "shell_item"]) {
+        } else if any(&["prefetch", "amcache", "appcompatcache", "shimcache", "bam", "userassist", "srum", "pca", "lnk", "olecf", "destinations", "jump", "shell_item", "windows:timeline", "windows_timeline", "mplog"]) || any(&ran) {
             self.exec_artifact(rec, out);
         } else if dt.starts_with("fs:") || any(&["filestat", "mft", "usnjrnl", "ntfs", "file stat", "file entry", "fs:stat", "$mft", "usn"]) {
-            let path = if rec.display_name.is_empty() { msg.to_string() } else { format!("{} {}", rec.display_name, msg) };
+            let path = if rec.display_name.is_empty() || matches!(rec.raw_src, crate::input::RawSrc::Native(_)) { msg.to_string() } else { format!("{} {}", rec.display_name, msg) };
             self.file_path_rules(rec, None, &path, out);
         }
     }
@@ -2126,6 +2164,9 @@ impl Engine {
                 out.tzcfg.push(TzCfg { host: norm_host(&rec.hostname), file: rec.file, name, bias, source: "registry" });
             }
         }
+        if self.registry_extra(rec, e, &key, text, out) {
+            return;
+        }
         let user_from_key = || -> String {
             // HKEY_CURRENT_USER is ambiguous; use NTUSER path from display_name when available
             let d = rec.display_name.to_ascii_lowercase();
@@ -2153,7 +2194,7 @@ impl Engine {
                 if let Some(u) = field_after_ci(text, "usernamehint: ").or_else(|| field_after_ci(text, "username hint: ")) {
                     f.detail = format!("UsernameHint: {}", u.trim_start_matches("[REG_SZ]").trim());
                 }
-                f.agg_key = format!("tsc|{}|{}", f.host, srv.to_ascii_lowercase());
+                f.agg_key = format!("tsc|{}|{}|{}", f.host, f.user, srv.to_ascii_lowercase());
                 out.findings.push(f);
             }
             return;
@@ -2170,7 +2211,11 @@ impl Engine {
                 }
                 f.target = srv.clone();
                 f.user = user_from_key();
-                f.agg_key = format!("tscmru|{}|{}", f.host, srv.to_ascii_lowercase());
+                // the key's time belongs to its newest entry, MRU0
+                if !c[0].contains("MRU0") {
+                    f.tag("untimed");
+                }
+                f.agg_key = format!("tscmru|{}|{}|{}", f.host, f.user, srv.to_ascii_lowercase());
                 out.findings.push(f);
             }
             return;
@@ -2228,8 +2273,23 @@ impl Engine {
             }
         }
         if low.contains("remote_server:") || low.contains("remoteserver:") || low.contains("map network drive") || low.contains("\\network\\") || low.contains("remotepath") || low.contains("runmru") || low.contains("typedpaths") || low.contains("bagmru") || low.contains("mrulist") {
-            for c in self.re_unc.captures_iter(text) {
-                shares.push((c[1].to_string(), c[2].trim().to_string()));
+            // the Run dialog's history ends each entry with "\1"
+            let clean;
+            let t = if low.contains("runmru") {
+                clean = text.replace("\\1 ", " ");
+                clean.trim_end_matches("\\1")
+            } else {
+                text
+            };
+            for c in self.re_unc.captures_iter(t) {
+                // "a: [REG_SZ] \\srv\share b: [REG_SZ] ...": the next value's name is not part of it
+                let mut sh = c[2].trim();
+                if t[c.get(0).unwrap().end()..].starts_with(": [REG_") {
+                    sh = sh.rsplit_once(' ').map(|x| x.0.trim()).unwrap_or("");
+                }
+                if !sh.is_empty() {
+                    shares.push((c[1].to_string(), sh.to_string()));
+                }
             }
             if shares.is_empty() {
                 if let (Some(s), Some(sh)) = (field_after_ci(text, "remote_server: ").or_else(|| field_after_ci(text, "remoteserver: ")), field_after_ci(text, "share_name: ").or_else(|| field_after_ci(text, "sharename: "))) {
@@ -2240,6 +2300,10 @@ impl Engine {
         if !shares.is_empty() {
             for (srv, sh) in shares {
                 let h = norm_host(&srv);
+                if h.eq_ignore_ascii_case("tsclient") {
+                    self.share(rec, e, &srv, &sh, "opened or mapped by this user", "REG", out);
+                    continue;
+                }
                 if h.is_empty() {
                     continue;
                 }
@@ -2295,7 +2359,9 @@ impl Engine {
                 }
                 f.target = srv.clone();
                 f.user = user_from_key();
-                f.agg_key = format!("puttysess|{}|{}", f.host, srv.to_ascii_lowercase());
+                f.tag("saved");
+                f.reason("A saved session shows that this user set up the connection, not that it was made");
+                f.agg_key = format!("puttysess|{}|{}|{}", f.host, f.user, srv.to_ascii_lowercase());
                 out.findings.push(f);
             }
             return;
@@ -2364,7 +2430,7 @@ impl Engine {
         None
     }
 
-    fn tools_in(&self, text: &str) -> Vec<&'static Tool> {
+    pub(crate) fn tools_in(&self, text: &str) -> Vec<&'static Tool> {
         let mut v: Vec<&'static Tool> = Vec::new();
         let b = text.as_bytes();
         for m in self.ac_tools.find_iter(text) {
@@ -2382,8 +2448,9 @@ impl Engine {
 
     fn exec_artifact(&self, rec: &Rec, out: &mut Out) {
         let dt = rec.data_type.to_ascii_lowercase();
-        let pc = rec.parser.to_ascii_lowercase();
-        let sl = rec.source_long.to_ascii_lowercase();
+        let native = matches!(rec.raw_src, crate::input::RawSrc::Native(_));
+        let pc = if native { String::new() } else { rec.parser.to_ascii_lowercase() };
+        let sl = if native { String::new() } else { rec.source_long.to_ascii_lowercase() };
         let k = |s: &str| dt.contains(s) || pc.contains(s) || sl.contains(s);
         let (artifact, proves_exec) = if k("prefetch") {
             ("Prefetch", true)
@@ -2397,6 +2464,20 @@ impl Engine {
             ("UserAssist", true)
         } else if k("srum") {
             ("SRUM", true)
+        } else if k("featureusage") {
+            ("Taskbar usage", true)
+        } else if k("recentapps") {
+            ("RecentApps", true)
+        } else if k("pca_store") {
+            ("Compatibility Assistant", true)
+        } else if k("lastvisited") {
+            ("File dialog history", true)
+        } else if k("muicache") {
+            ("MuiCache", true)
+        } else if k("timeline") {
+            ("Windows Timeline", true)
+        } else if k("mplog") {
+            ("Defender log (MPLog)", false)
         } else if k("pca") {
             ("PCA", true)
         } else if k("destinations") || k("olecf") || k("jump") {
@@ -2407,6 +2488,28 @@ impl Engine {
             ("execution artefact", false)
         };
         let text = &rec.message;
+        // Only the shortcuts Windows makes in the Recent folder show that something was opened;
+        // those in the Start menu, on the desktop and in Quick Launch come with the program.
+        let place = rec.display_name.to_ascii_lowercase().replace('/', "\\");
+        let menu = artifact == "LNK" && ["\\start menu\\", "\\desktop\\", "\\quick launch\\", "\\winx\\", "\\sendto\\"].iter().any(|x| place.contains(x));
+        let proves_exec = proves_exec && !menu;
+        // the Remote Desktop client's own list of destinations
+        let server = self.re_mstsc.captures(text).map(|c| c[1].to_string()).or_else(|| rec.attr("arguments").and_then(|a| self.re_mstsc.captures(&a).map(|c| c[1].to_string())));
+        if let (Some(s), true) = (server, matches!(artifact, "Jump list" | "LNK")) {
+            let mut f = self.mk(rec, None, Cat::Rdp, "RDP-OUT-ART", format!("RDP connection to {} ({} of the Remote Desktop client)", s, artifact), SEV_MED, Dir::Out).mitre(&["T1021.001"]).method("RDP");
+            crate::rules_art::set_dst(&mut f, &s);
+            f.target = s.clone();
+            f.user = self.rec_user(rec);
+            f.agg_key = format!("rdpjump|{}|{}", f.user, s.to_ascii_lowercase());
+            out.findings.push(f);
+            return;
+        }
+        // programs and files a program loaded from another computer
+        for p in rec.attr("remote_files").unwrap_or_default().split('|').take(8) {
+            if let Some(c) = self.re_unc.captures(p) {
+                self.share(rec, None, &c[1], c[2].trim(), "program loaded files from it (Prefetch)", "EXEC-ART", out);
+            }
+        }
         for t in self.tools_in(text) {
             if t.builtin && !proves_exec {
                 continue;
@@ -2414,7 +2517,13 @@ impl Engine {
             let path = extract_path_for(text, t.exe).unwrap_or_else(|| t.exe.to_string());
             self.tool_finding(rec, None, t, artifact, &path, out);
             if let Some(last) = out.findings.last_mut() {
-                if !proves_exec {
+                // these times are the program file's own, often years older than its arrival
+                if artifact == "ShimCache" || rec.ts_desc.contains("Link Time") {
+                    last.tag("file-time");
+                }
+                if menu {
+                    last.reason("A shortcut in the Start menu or on the desktop shows that the program is installed; it does not prove execution");
+                } else if !proves_exec {
                     last.reason(format!("{} records presence/registration; it does not prove execution", artifact));
                 }
             }
@@ -2424,6 +2533,10 @@ impl Engine {
                 let srv = c[1].to_string();
                 let sh = c[2].trim().to_string();
                 let h = norm_host(&srv);
+                if h.eq_ignore_ascii_case("tsclient") {
+                    self.share(rec, None, &srv, &sh, if artifact == "LNK" { "file opened (shortcut)" } else { "file opened (jump list)" }, "EXEC-ART", out);
+                    continue;
+                }
                 if h.is_empty() {
                     continue;
                 }
@@ -2435,24 +2548,37 @@ impl Engine {
                     f.dst_host = h;
                 }
                 f.target = format!("\\\\{}\\{}", srv, sh);
-                f.agg_key = format!("lnkshare|{}|{}|{}", f.host, srv.to_ascii_lowercase(), sh.to_ascii_lowercase());
+                f.user = self.rec_user(rec);
+                f.agg_key = format!("lnkshare|{}|{}|{}|{}", f.host, f.user.to_ascii_lowercase(), srv.to_ascii_lowercase(), sh.to_ascii_lowercase());
                 out.findings.push(f);
-            }
-            if icontains(text, "mstsc") || icontains(text, "/v:") {
-                self.cmd_rules(rec, None, &format!("mstsc {}", text), "", "", 0, out);
             }
         }
     }
 
     fn file_path_rules(&self, rec: &Rec, e: Option<&Evtx>, text: &str, out: &mut Out) {
         let low = text.to_ascii_lowercase().replace('/', "\\");
+        // the file's own name when the record has one: a path can contain spaces
+        let pathkey = if e.is_none() && !rec.display_name.is_empty() { rec.display_name.to_ascii_lowercase().replace('/', "\\") } else { low.split_whitespace().next().unwrap_or(&low).to_string() };
+        let first = out.findings.len();
+        self.file_rules(rec, e, text, &low, &pathkey, out);
+        for f in &mut out.findings[first..] {
+            if rec.ts_desc.starts_with("File name entry") {
+                f.reason(format!("The file's own creation time says {}: older times come from installers and archives, or were set back to hide the file (timestomping)", rec.attr("created").unwrap_or_default()));
+            }
+            if rec.attr("deleted").is_some() {
+                f.reason("The file was deleted; its MFT record still describes it");
+            }
+        }
+    }
+
+    fn file_rules(&self, rec: &Rec, e: Option<&Evtx>, text: &str, low: &str, pathkey: &str, out: &mut Out) {
+        let pathkey = pathkey.to_string();
         let mut push = |me: &Self, cat: Cat, title: &str, sev: u8, dir: Dir, mitre: &[&'static str], key: String, method: &'static str| {
             let mut f = me.mk(rec, e, cat, "FILE", title, sev, dir).mitre(mitre).method(method);
             f.target = truncate(text, 400);
             f.agg_key = format!("file|{}|{}", title, key);
             out.findings.push(f);
         };
-        let pathkey = low.split_whitespace().next().unwrap_or(&low).to_string();
         if low.contains("psexesvc") || low.contains("remcomsvc") || low.contains("csexecsvc") || (low.contains("\\windows\\paexec") && low.contains(".exe")) {
             push(self, Cat::PsExec, "PsExec service binary on disk", SEV_HIGH, Dir::In, &["T1569.002", "T1021.002"], pathkey.clone(), "PsExec");
             return;
@@ -2557,7 +2683,7 @@ fn xml_tag(xml: &str, tag: &str) -> String {
     String::new()
 }
 
-fn suspicious_action(s: &str) -> bool {
+pub(crate) fn suspicious_action(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     [
         "cmd.exe", "cmd /c", "powershell", "pwsh", "rundll32", "mshta", "regsvr32", "wscript", "cscript", "certutil", "bitsadmin", "\\temp\\", "\\appdata\\", "\\users\\public\\", "\\programdata\\",
@@ -2610,6 +2736,26 @@ fn extract_path_for(text: &str, exe: &str) -> Option<String> {
     // walk back to the start of the path
     let b = text.as_bytes();
     let mut s = p;
+    // a path with spaces: back to the nearest drive, device or variable, unless another
+    // program or a quote lies between
+    let mut head = low[..p].rfind(":\\").map(|q| {
+        // "C:\..." keeps its letter, "NTFS:\..." is a volume and not part of the path
+        let letter = q > 0 && b[q - 1].is_ascii_alphabetic() && (q == 1 || !b[q - 2].is_ascii_alphanumeric());
+        if letter { q - 1 } else { q + 1 }
+    });
+    if head.is_none() && low.starts_with('\\') {
+        head = Some(0);
+    }
+    for m in ["\\device\\", "\\??\\", "%", "\\\\"] {
+        let q = low[..p].rfind(m).map(|q| if m == "%" { low[..q].rfind('%').unwrap_or(q) } else { q });
+        head = head.max(q);
+    }
+    if let Some(h) = head {
+        let t = &low[h..p];
+        if t.ends_with('\\') && !t.contains(['"', '|', '\t', '<', '>', '[', ']']) && ![".exe", ".dll", ".lnk", ": "].iter().any(|x| t.contains(x)) && text.is_char_boundary(h) {
+            return Some(text[h..end].to_string());
+        }
+    }
     while s > 0 {
         let c = b[s - 1];
         if c == b' ' || c == b'[' || c == b'"' || c == b'\'' || c == b'(' || c == b'=' || c == b',' || c == b';' || c == b'|' {

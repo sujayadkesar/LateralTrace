@@ -146,6 +146,7 @@ select:focus, input:focus { border-color: var(--pri); box-shadow: 0 0 0 3px rgba
 /* ---------------------------------------------------------------- cards & badges */
 .card { background: #fff; border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--sh); }
 .card.p { padding: 18px 20px; }
+.card > summary.p { padding: 11px 14px; cursor: pointer; }
 .sev { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; border-radius: 6px; padding: 1px 7px; line-height: 18px; }
 .sev0 { background: #f1f5f9; color: #475569; } .sev1 { background: #dbeafe; color: #1d4ed8; } .sev2 { background: #fef3c7; color: #b45309; } .sev3 { background: #ffedd5; color: #c2410c; } .sev4 { background: #fee2e2; color: #b91c1c; }
 .pill { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); background: #fff; border-radius: 99px; padding: 1px 9px; font-size: 12px; margin: 2px 4px 2px 0; white-space: nowrap; }

@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.4.0
+
+### Disk images
+- **New input: disk images.** Give LateralTrace the first file of an E01 or Ex01 set, a raw/dd image (also split into `.001`, `.002` …), or a VHD, VHDX, VMDK, VDI or QCOW2 disk, and it hunts for traces of remote access in it. The window has a **Disk image** button; images can also be dropped on it. Nothing is mounted or extracted, no administrator rights are needed, and the image is only read.
+- **Built-in readers** for these containers, MBR and GPT partitions, NTFS (compressed, sparse and system-compressed files, fragmented file tables) and volume shadow copies. A 200 GB volume in an 85 GB E01 set takes about 20 seconds, because only the file table and the artifacts are read.
+- **Damaged and incomplete images** are read as far as possible: missing segments, images that were cut off, chunks that fail their checksum, a broken boot sector or file table start. What is missing is named in the log, at the top of the report's limitations and in *Sources & method*, so an incomplete copy is not mistaken for a clean computer. BitLocker volumes and other file systems are named, with what to do about them.
+- **Collected folders** (KAPE, Velociraptor, CyLR or a plain copy of the system drive) and single artifact files are read the same way.
+- **New commands:** `image-info`, `image-verify` (reads the whole image and compares its stored hashes) and `artifacts` (prints every record read; `--save` copies the artifact files out of the image).
+
+### Remote access without event logs
+- **Outgoing RDP:** Terminal Server Client registry keys (Default, Servers, LocalDevices), jump lists, `.rdp` files (also deleted ones), the RDP bitmap cache, and mstsc or msrdc execution from prefetch, UserAssist, BAM, SRUM, Amcache, ShimCache and the Windows 11 compatibility assistant. When independent artifacts name the same server, one finding says so: *Outgoing RDP to X confirmed by n independent sources*.
+- **Incoming RDP:** the virtual keyboard and mouse Windows creates for every RDP session, execution of rdpclip.exe and tstheme.exe, User Access Logging on servers, RDP port, NLA and shadowing settings, and firewall rules.
+- **PsExec, tools and other clients:** PSEXESVC traces and PsExec key files that name the source computer, about 120 tools by name anywhere on the disk, TeamViewer, AnyDesk, RustDesk and UltraViewer logs, saved connections of PuTTY, WinSCP, mRemoteNG, MobaXterm, FileZilla, RDCMan and VNC viewers, OpenSSH files, PowerShell history and transcripts, shellbags, LNK files, scheduled tasks (also ones hidden from the Task Scheduler), hidden accounts and Defender's support log.
+- **Deleted evidence:** the NTFS change journal gives the exact time a `.rdp`, prefetch or event-log file was created or deleted; deleted files are read again when they are provably intact.
+- **Tampered event logs:** a log that is missing, that starts anew after Windows was installed, or that has gaps in its record numbers is a finding. So is an RDP session that other artifacts prove but the event logs, although they cover that time, do not contain.
+
+### Report
+- *Sources & method* lists every kind of artifact searched for, with files, records, time span and what could not be read, and the facts of each image (acquisition data, hashes, partitions, Windows version, shadow copies). The Excel workbook has the same as sheets.
+- **Peak of activity:** when most critical and high findings fall into a short period of a long time span, the summary says so and the date filter offers that period.
+- Findings show which artifact they come from, and tables tell apart a time of use from the last-written time of a file or registry key.
+
+### Fixes
+- The report location is tested before the analysis starts, and a file that is part of the evidence is refused as the report file.
+- JSON files that are not plaso output are no longer taken for a timeline.
+- In the window, long texts no longer overlap in small windows.
+
+### Tests
+- `verify_report.py` makes 98 checks. A synthetic Windows volume (`gen_image.py`) is written in every supported format: each must give the same findings, sessions and tools must be found although the event logs were cleared or edited, and damaged, incomplete, encrypted and foreign images must be reported as such.
+
 ## 2.3.1
 
 ### Fixes

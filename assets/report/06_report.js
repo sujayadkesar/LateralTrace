@@ -1,6 +1,7 @@
 
 /* ============================================================== incident report (story) */
-const lmEdge = e => e && e.ok + e.oth > 0 && e.m !== "Kerberos TGS" && e.m !== "NTLM";
+/* e.cfg: only saved settings name the target, nothing shows a connection */
+const lmEdge = e => e && !e.cfg && e.ok + e.oth > 0 && e.m !== "Kerberos TGS" && e.m !== "NTLM";
 const firstOk = e => (e.ts && e.ts.length ? e.ts[0] : e.first);
 const PH = {
   access: {name: "Initial access", col: "#e11d48", titles: ["Getting in", "Another way in", "Back in"], lesson: "Remote entry points are the cheapest place to stop an intrusion. Every internet-facing RDP, SSH, VPN or remote-tool logon in this chapter should be matched to a known person and device."},
@@ -25,6 +26,8 @@ const HOWTO = {
   "Kerberos TGS": "4769 on domain controllers. RC4 (0x17) tickets requested for many service accounts indicate Kerberoasting.",
   "NTLM": "4776 on domain controllers; 4624 with the NTLM package and a zero key length can indicate pass-the-hash.",
   "TeamViewer": "TeamViewer connection logs (Connections_incoming.txt), service installation and the TeamViewer ID in the registry.",
+  "UltraViewer": "UltraViewer's ConnectionLog.log, its service install and prefetch or SRUM entries of UltraViewer_Desktop.exe.",
+  "RustDesk": "RustDesk logs, its service install and firewall entries.",
   "AnyDesk": "AnyDesk ad.trace / connection_trace.txt, its service install and incoming session events.",
   "ScreenConnect": "ScreenConnect / ConnectWise Control service install and its application event log entries.",
   "VPN": "RAS / VPN gateway logs: connection from an external address with this account, followed by internal logons.",
@@ -148,7 +151,7 @@ function reportStats() {
   const tech = new Set(), tac = new Set();
   for (const f of F) if (f.s >= 1) for (const m of f.m || []) { tech.add(m); ((D.mitre[m] || ["", ""])[1] || "").split(/\s*,\s*/).forEach(x => x && tac.add(x)); }
   let a = Infinity, b = -Infinity;
-  for (const f of F) if (f.s >= 2 && okTs(f.t)) { if (f.t < a) a = f.t; const e = okTs(f.t2) ? f.t2 : f.t; if (e > b) b = e; }
+  for (const f of F) if (f.s >= 2 && actTs(f)) { if (f.t < a) a = f.t; const e = okTs(f.t2) ? f.t2 : f.t; if (e > b) b = e; }
   if (a === Infinity) for (const f of F) if (okTs(f.t)) { if (f.t < a) a = f.t; if (f.t > b) b = f.t; }
   const sc = [0, 0, 0, 0, 0]; F.forEach(f => sc[f.s]++);
   const methods = {}; lm.forEach(e => { const m = methods[e.m] = methods[e.m] || {n: 0, ev: 0}; m.n++; m.ev += e.ok + e.oth; });
@@ -173,7 +176,19 @@ function heroLead(st) {
   } else {
     h += `${F.length ? `the timelines contain <b>${num(F.length)}</b> remote-access findings, but no successful host-to-host movement was reconstructed.` : "no remote-access or lateral-movement evidence was found in the timelines."}`;
   }
+  if (D.peak) h += ` <b>${D.peak[2] === D.peak[3] ? "All " + num(D.peak[2]) : num(D.peak[2]) + " of the " + num(D.peak[3])} critical and high findings</b> fall ${D.peak[0] === D.peak[1] ? `at <b>${peakText()}</b>` : `between <b>${peakText()}</b>`}.`;
   return h.charAt(0).toUpperCase() + h.slice(1);
+}
+/* the report's title: the peak says more than a long time span full of normal logons */
+function headline(st, lm, list, peak) {
+  if (!lm.length) return list.length ? "Remote access review" : "No lateral movement found";
+  const day = t => fmtTs(t, "dmy"), span = st.a !== Infinity && st.b > st.a ? st.b - st.a : 0;
+  return `Lateral movement across ${plural(st.reached.size, "host")}` + (peak ? `, peak ${day(peak[0]) === day(peak[1]) ? "on " + day(peak[0]) : day(peak[0]) + " to " + day(peak[1])}` : span ? (span > 60 * 864e8 ? " over " : " in ") + spanText(span) : "");
+}
+/* the period in which the serious findings cluster */
+function peakText() {
+  const [a, b] = D.peak, day = t => fmtTs(t, "dmy"), hm = t => fmtTs(t, "hm");
+  return esc(a === b ? `${day(a)} ${hm(a)}` : `${day(a)} ${hm(a)} and ${day(a) === day(b) ? "" : day(b) + " "}${hm(b)}`);
 }
 function donut(sc) {
   const tot = sc.reduce((a, b) => a + b, 0) || 1, R = 42, C = 2 * Math.PI * R;
@@ -186,8 +201,10 @@ function bars(L, col) {
   const mx = Math.max(1, ...L.map(x => x[1]));
   return `<div class="bars">${L.map(x => `<div class="b"><span>${x[2] || ""}${esc(x[0])}</span><b>${num(x[1])}</b><div class="tr"><span style="width:${(100 * x[1] / mx).toFixed(1)}%;background:${x[3] || col}"></span></div></div>`).join("")}</div>`;
 }
+/* evidence from more than one year: dates in the text need it */
+const MANYY = (() => { let a = Infinity, b = -Infinity; for (const f of F) if (f.s >= 1 && actTs(f)) { a = Math.min(a, f.t); b = Math.max(b, f.t); } return b > a && fmtTs(a, "date").slice(0, 4) !== fmtTs(b, "date").slice(0, 4); })();
 function storySeg(s) {
-  const tk = x => esc(x).replace(/\u0001(-?\d+)\u0001/g, (m, v) => `<span class="ts">${esc(fmtTs(+v, "dm") + " " + fmtTs(+v, "time"))}</span>`).replace(/\n/g, "<br>");
+  const tk = x => esc(x).replace(/\u0001(-?\d+)\u0001/g, (m, v) => `<span class="ts">${esc(fmtTs(+v, MANYY ? "dmy" : "dm") + " " + fmtTs(+v, "time"))}</span>`).replace(/\n/g, "<br>");
   if (s.r != null) return refLink(s.r, s.t ? s.t : "#" + s.r);
   if (s.b != null) return `<b>${tk(s.b)}</b>`;
   return tk(s.t || "");
@@ -280,13 +297,13 @@ INIT.report = function () {
   const S = REPORT.steps = buildSteps(), C = REPORT.chapters = buildChapters(S);
   const fa = D.first && byId.get(D.first.id);
   const hostsSeen = new Set(HOSTS.map(h => h.name)).size;
-  const title = st.lm.length ? `Lateral movement across ${plural(st.reached.size, "host")}${st.a !== Infinity && st.b > st.a ? (st.b - st.a > 60 * 864e8 ? " over " : " in ") + spanText(st.b - st.a) : ""}` : (F.length ? "Remote access review" : "No lateral movement found");
+  const title = headline(st, st.lm, F, D.peak);
   const statCard = (ic, col, v, l, s) => `<div class="stat"><div class="icchip" style="background:${rgba(col, .1)};color:${col}">${ico(ic)}</div><div class="v">${v}</div><div class="l">${l}</div><div class="s" title="${esc(s)}">${esc(s)}</div></div>`;
   let h = `<div class="hero" id="r-hero"><div class="top"><div>
       <div class="eyebrow"><span class="pulse"></span>Incident report · ${esc(CASE || "Lateral movement analysis")}</div>
       <h1>${esc(title)}</h1>
       <p class="lead">${heroLead(st)}</p>
-      <div class="metarow"><span>${ico("clock")} Times in <b>${esc(TZ.label())}</b></span><span>${ico("db")} <b>${num(m.rows)}</b> timeline rows from <b>${plural(FILES.length, "file")}</b></span><span>${ico("host")} <b>${num(hostsSeen)}</b> hosts seen</span><span>${ico("report")} Generated <b>${esc(fmtTs(m.generated, "dthm"))}</b> by ${esc(m.tool || "LateralTrace")} ${esc(m.version || "")}</span></div>
+      <div class="metarow"><span>${ico("clock")} Times in <b>${esc(TZ.label())}</b></span><span>${ico("db")} <b>${num(m.rows)}</b> ${srcKinds().nat ? "events" : "timeline rows"} from <b>${plural(FILES.length, srcKinds().nat ? "input" : "file")}</b></span><span>${ico("host")} <b>${num(hostsSeen)}</b> hosts seen</span><span>${ico("report")} Generated <b>${esc(fmtTs(m.generated, "dthm"))}</b> by ${esc(m.tool || "LateralTrace")} ${esc(m.version || "")}</span></div>
       <div class="heroacts"><button class="btn pri" data-export>${ico("print")} Export forensic report</button><span class="small muted">Print-ready report with evidence references, IOCs and ATT&amp;CK mapping (HTML or PDF)</span></div>
     </div><div class="art">${heroArt()}</div></div>
     <div class="stats">
@@ -294,7 +311,7 @@ INIT.report = function () {
       ${statCard("route", "#4f46e5", num(st.lm.length), "Lateral movements", st.failOnly ? `+${num(st.failOnly)} failed-only paths` : `${(D.chains || []).length} multi-hop chain(s)`)}
       ${statCard("user", "#d97706", num(st.accts.length), "Accounts used", `${(D.accounts || []).filter(a => a.admin).length} with admin logons`)}
       ${statCard("target", "#9333ea", num(st.tech.size), "ATT&CK techniques", `across ${plural(st.tac.size, "tactic")}`)}
-      ${statCard("clock", "#0891b2", st.a !== Infinity ? esc(spanText(Math.max(0, st.b - st.a)) || "0 s") : "–", "Attack window", st.a !== Infinity ? `${fmtTs(st.a, "dm")} → ${fmtTs(st.b, "dm")}` : "no timestamps")}
+      ${statCard("clock", "#0891b2", st.a !== Infinity ? esc(spanText(Math.max(0, st.b - st.a)) || "0 s") : "–", D.peak ? "Activity window" : "Attack window", D.peak ? `peak ${fmtTs(D.peak[0], "dmy")}${fmtTs(D.peak[0], "dmy") === fmtTs(D.peak[1], "dmy") ? "" : " → " + fmtTs(D.peak[1], "dmy")}` : st.a !== Infinity ? `${fmtTs(st.a, MANYY ? "dmy" : "dm")} → ${fmtTs(st.b, MANYY ? "dmy" : "dm")}` : "no timestamps")}
       ${statCard("alert", "#dc2626", num(st.sc[4] + st.sc[3]), "Critical + high", `${num(st.sc[4])} critical · ${num(st.sc[2])} medium`)}
     </div></div>`;
 
@@ -352,10 +369,10 @@ INIT.report = function () {
   h += `<div class="rsec" id="r-reco"><div class="kicker">Next steps</div><h2>Recommendations</h2>${recommendations(st)}</div>`;
   const cav = (D.story || []).find(p => p.kind === "caveats");
   h += `<div class="rsec alt" id="r-scope"><div class="kicker">Method</div><h2>How to read this report</h2><div class="exec"><div class="prose">
-      <p>All times are shown in <b>${esc(TZ.label())}</b>; change it with “Show times in” at the bottom left. ${srcKinds().pl ? 'plaso stores every timestamp as UTC; LateralTrace reads the UTC value (json_line <span class="ts">timestamp</span>, the ISO offset in dynamic CSV). ' : ""}${srcKinds().nat ? "Event logs record each event\u2019s time as a Windows FILETIME in UTC. " : ""}Times are converted for display only, so changing the zone never changes the evidence.</p>
+      <p>All times are shown in <b>${esc(TZ.label())}</b>; change it with “Show times in” at the bottom left. ${srcTime()}. Times are converted for display only, so changing the zone never changes the evidence.</p>
       ${cav ? `<p>${cav.segs.map(storySeg).join("")}</p>` : ""}
       <p>Every statement in this report links to the finding it comes from, and every finding to where it was found (${srcWhere()}) and its original fields. Details: <a data-go="sources">Sources &amp; method</a>.</p></div>
-      <div class="glance"><div class="card"><h5>Inputs</h5>${FILES.slice(0, 8).map(fi => `<div class="small" style="margin-bottom:6px"><b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="tiny muted">${esc(fi.format)} · ${num(fi.rows)} ${fi.logs ? "records" : "rows"} · host ${esc(fi.host)}</div></div>`).join("")}${FILES.length > 8 ? `<div class="tiny muted">+${FILES.length - 8} more</div>` : ""}</div></div></div></div>`;
+      <div class="glance"><div class="card"><h5>Inputs</h5>${FILES.slice(0, 8).map(fi => `<div class="small" style="margin-bottom:6px"><b>${esc(fi.path.split(/[\\/]/).pop())}</b><div class="tiny muted">${esc(fi.format)} · ${num(fi.rows)} ${isNat(fi) ? "records" : "rows"} · host ${esc(fi.host)}</div></div>`).join("")}${FILES.length > 8 ? `<div class="tiny muted">+${FILES.length - 8} more</div>` : ""}</div></div></div></div>`;
 
   el.innerHTML = h;
   $("[data-export]", el).onclick = openExport;

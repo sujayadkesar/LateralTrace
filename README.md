@@ -5,7 +5,7 @@
 <h1 align="center">LateralTrace</h1>
 
 <p align="center">
-  <b>Follow an intruder from host to host in your plaso timelines or straight from Windows event logs.</b><br>
+  <b>Follow an intruder from host to host: straight from a disk image, from Windows event logs or from plaso timelines.</b><br>
   Remote access and lateral movement analysis for Windows and Linux. One exe, nothing to install, and one offline HTML report.
 </p>
 
@@ -53,11 +53,13 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 
   Category counts follow the filters, and *Clear all filters* resets everything.
 - **Any time zone.** Servers in IST, PST and UTC are correlated on one UTC time line. Each host's own configured zone is read from its registry and listed, l2tcsv exported in local time is converted, and the report shows every timestamp in UTC, IST, your local zone or any IANA zone, including the calendar, the charts and the exports.
+- **Disk images, straight in.** Give it an E01, raw, VHD(X), VMDK, VDI or QCOW2 image and it hunts through the Windows volumes for some thirty kinds of remote-access artifacts, in volume shadow copies too. Nothing is mounted, nothing is extracted, the image is only read. An 85 GB E01 set takes about 20 seconds.
+- **When the event logs are gone.** RDP sessions in and out, PsExec and remote-access tools are also proven from the registry, prefetch, SRUM, BAM, jump lists, `.rdp` files, the RDP bitmap cache and the NTFS change journal. Missing, cleared and edited event logs are findings of their own.
 - **Event logs in seconds.** Point it at a triage collection's `winevt\Logs` folder and it reads the `.evtx` files itself: no plaso run first. Records left in unused space by a cleared or overwritten log are recovered and marked as such.
 - **Evidence first.** Click any finding to see the source file, row and line (or event log and record), the parser, the original fields, and the rule that flagged it with its references.
 - **Deterministic.** The same input always gives the same findings, IDs, chains and story. Conclusions come from documented rules applied to concrete rows, not from statistics.
 - **Fast and self-contained:**
-  - a native 4 MB exe for Windows 10/11 x64 that uses only system DLLs;
+  - a native 5 MB exe for Windows 10/11 x64 that uses only system DLLs;
   - streams millions of rows on every core;
   - runs fully offline;
   - the report has no CDN or network access, so it works from a USB stick and can be archived with the case.
@@ -65,8 +67,8 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 ## Quick start
 
 1. **Download** [`LateralTrace.exe`](https://github.com/sujayadkesar/LateralTrace/releases/latest/download/LateralTrace.exe) from the [latest release](https://github.com/sujayadkesar/LateralTrace/releases/latest). No installer is needed.
-2. **Create timelines** with plaso, one per host or all together (see the table below), **or** use the event logs of a triage collection as they are (`C\Windows\System32\winevt\Logs`).
-3. **Run** `LateralTrace.exe`, drag the timelines or folders onto the window (or use **Add files**, **Add folder** or **Event logs**, which open the Explorer picker), and click **Analyze**.
+2. **Take what you have:** a disk image (its first segment), a triage collection (KAPE, Velociraptor, CyLR …), a folder of event logs, or plaso timelines. You can mix them: one report covers all hosts.
+3. **Run** `LateralTrace.exe`, drag the files or folders onto the window (or use **Add files**, **Disk image**, **Add folder** or **Event logs**, which open the Explorer picker), and click **Analyze**.
 4. Click **Open report**.
 
 <p align="center"><img src="docs/images/gui.png" alt="LateralTrace window: evidence list with type badges, case and run, activity log" width="760"></p>
@@ -74,7 +76,7 @@ The result is a single HTML report that tells the story of the intrusion. Every 
 For scripts, the same exe also has a command line:
 
 ```powershell
-LateralTrace.exe analyze -o C:\Cases\IR-42\report.html --case "IR-42" C:\Cases\IR-42\timelines
+LateralTrace.exe analyze -o C:\Cases\IR-42\report.html --case "IR-42" D:\Evidence\WS03.E01 C:\Cases\IR-42\timelines
 ```
 
 > **Windows SmartScreen.** The exe is not code-signed, so on first run SmartScreen may say *"Windows protected your PC"*. Choose *More info → Run anyway*. You can check the download against the SHA-256 published with each release:
@@ -86,6 +88,8 @@ LateralTrace.exe analyze -o C:\Cases\IR-42\report.html --case "IR-42" C:\Cases\I
 
 | Format | How to produce it | Notes |
 |---|---|---|
+| **Disk image** | FTK Imager, EnCase, Guymager, `dd`, or the disk of a virtual machine | E01 and Ex01 (all segments), raw/dd/img (also split into `.001`, `.002` …), VHD, VHDX, VMDK, VDI, QCOW2. Give the first file. See [Disk images](#disk-images-and-collected-folders). |
+| **Collected folder** | KAPE, Velociraptor, CyLR or any copy of a system drive | A folder with `Windows\System32` or `Users` in it is one host; the same artifacts are read as from an image. Single artifact files (`NTUSER.DAT`, `SRUDB.dat`, `*.pf` …) work too. |
 | `.plaso` storage | `log2timeline.py --storage-file host.plaso image.E01` | Read directly by a built-in read-only SQLite reader. Supports the current and the legacy layout. |
 | psort **dynamic** CSV | `psort.py -o dynamic -w host.csv host.plaso` | Default fields are enough. Extra fields such as `--additional_fields event_identifier,source_name,strings,xml_string` are used when present. |
 | psort **l2tcsv** | `psort.py -o l2tcsv -w host.csv host.plaso` | Export with psort's default UTC output time zone (see [Time zones](#time-zones)). |
@@ -100,6 +104,25 @@ You can load any number of files or folders; folders are searched recursively. E
 
 You can force it with `--host file=HOST`.
 
+### Disk images and collected folders
+
+Attackers clear event logs. What they rarely clean is everything else Windows writes when somebody uses Remote Desktop or PsExec. LateralTrace opens the image itself, finds these artifacts, and correlates them with whatever is left of the logs.
+
+| Question | Artifacts read |
+|---|---|
+| **Who connected out from here with RDP, and where to?** | `NTUSER.DAT\Software\Microsoft\Terminal Server Client` (Default MRU, Servers, UsernameHint, LocalDevices), jump lists of mstsc, `Default.rdp` and every other `.rdp` file, the RDP bitmap cache, and mstsc.exe or the Remote Desktop app (msrdc.exe) in prefetch, UserAssist, BAM, SRUM (with bytes sent and received), Amcache, ShimCache and the Windows 11 compatibility assistant |
+| **Who came in with RDP?** | The virtual keyboard and mouse that Windows creates for each RDP session (`Enum\TERMINPUT_BUS`), with first and last use per session number; rdpclip.exe and tstheme.exe in prefetch, BAM, SRUM and the change journal; User Access Logging on servers (account, address, day); RDP settings, port, NLA, shadowing and firewall rules |
+| **Was PsExec or another tool used?** | PSEXESVC service key, prefetch, its key files (which name the source computer), EULA registry values, tools known by name anywhere on the disk, shellbags, LNK files, MountPoints2, PowerShell history and transcripts, scheduled tasks (also ones hidden from the Task Scheduler), Defender's support log |
+| **Remote-access tools and saved connections** | TeamViewer, AnyDesk, RustDesk and UltraViewer logs; servers saved in or visited with PuTTY, WinSCP, mRemoteNG, MobaXterm, FileZilla, RDCMan and VNC viewers; OpenSSH known hosts and keys |
+| **What was removed?** | The NTFS change journal (deleted `.rdp`, prefetch and log files with their exact time), deleted entries of the file table, the Recycle Bin, volume shadow copies |
+| **Were the event logs tampered with?** | Logs that are missing, start anew after the installation date or have gaps in their record numbers; RDP sessions that other artifacts prove but the logs do not contain |
+
+- **Built to take any image.** The readers are written for damaged evidence and need no driver, no mounting and no administrator rights. A missing segment, an image that was cut off, a damaged chunk or a broken boot sector costs only what it held; the report says at the top what is missing. MBR, GPT and single-volume images are recognised. Registry hives are read with their transaction logs, compressed and sparse files are supported, and files are read in volume shadow copies when they differ from the live disk.
+- **Checked against reference implementations.** Image content, file lists, registry values, prefetch, LNK, jump lists, SRUM and change-journal records were compared with the libyal libraries plaso uses. On every build the CI writes one synthetic Windows volume in all formats and checks that each gives the same findings, and that damaged images are handled.
+- **What an artifact proves.** ShimCache shows that a file was present, not that it ran; a saved server name shows an intention, not a session. Findings say so, and an outgoing session is raised in severity only when independent artifacts agree.
+- **Not read natively:** BitLocker volumes (unlock and image the unlocked volume first), and FAT, exFAT, ReFS, Linux and macOS file systems. The report names them; process those with plaso and add the result.
+- **Tools for the command line:** `image-info` shows container, partitions and volumes; `image-verify` reads the whole image and compares it with the hashes stored in it; `artifacts <image> --save <folder>` copies the artifact files out for use in other tools.
+
 ### Event logs without plaso
 
 Most of LateralTrace's detections come from Windows event logs: logons and logon failures, explicit credentials, Kerberos and NTLM, RDP and its session logs, SMB shares, services, scheduled tasks, WinRM and PowerShell, WMI, Sysmon, account changes and log clearing. For these, a folder of `.evtx` files is enough, and reading it takes seconds instead of a plaso run.
@@ -110,7 +133,7 @@ Most of LateralTrace's detections come from Windows event logs: logons and logon
 - **The host's own address.** When the collection also holds the SYSTEM hive next to the logs (`…\System32\config\SYSTEM`), its computer name and TCP/IP interfaces give the host's own addresses and gateway, as the registry does for plaso input. Without it, the report says the host's own IP address is unknown.
 - **Evidence** is cited as the log and its EventRecordID, for example `Security.evtx record 48211`, in the report, the CSV/JSON exports and the forensic report.
 - **Accuracy.** Records read exactly as Windows' own event log API (`EvtRender`) renders them: every System value and every EventData and UserData value. This was checked on more than a million records of real Windows 10/11 and Server logs, and the CI checks it on every build with synthetic logs. On the same host, the event-log findings are the same as from a plaso timeline of that host.
-- **Not covered without plaso:** registry, Prefetch and Amcache, file system, browser and Linux artefacts. Process the whole collection with plaso when you need those; you can analyse plaso timelines and event-log folders together.
+- **Give the whole collection if you have it.** A folder that holds only event logs is read as described here. When the collection also has registry hives, prefetch and so on, add its top folder instead: everything is read ([Disk images and collected folders](#disk-images-and-collected-folders)). Browser history and Linux artifacts still need plaso; you can analyse all kinds of input together.
 
 ## The report
 
@@ -142,7 +165,7 @@ The report has these views:
   - how IPs were resolved to hosts;
   - the full rule catalogue with logic and references.
 
-You can try it with [`docs/sample-report.html`](docs/sample-report.html): download the file and open it in any modern browser. It comes from the synthetic five-host scenario in `testdata/`.
+You can try it with [`docs/sample-report.html`](docs/sample-report.html): download the file and open it in any modern browser. It comes from the synthetic scenario in `testdata/`: five hosts as plaso timelines, and a workstation with cleared event logs as an E01 image.
 
 ### Forensic report export
 
@@ -193,9 +216,15 @@ LateralTrace.exe                       start the graphical interface
 LateralTrace.exe gui <input>...        start it with these inputs already listed
 LateralTrace.exe analyze [options] <input>...
 LateralTrace.exe evtx-xml <file.evtx>  print every record of an event log as XML, one per line
+LateralTrace.exe image-info <image>    show the container, partitions and volumes of an image
+LateralTrace.exe image-verify <image>  read the whole image and compare it with its stored hashes
+LateralTrace.exe artifacts <input> [--save <empty folder>]
+                                       print every record read from the artifacts of an image or
+                                       a collected folder; --save also copies the files out
 
-  <input> is a plaso timeline (.plaso, dynamic CSV, l2tcsv, json_line), a folder of
-  .evtx event logs (one host), a single .evtx file, or a folder to search recursively.
+  <input> is a disk image (its first file), a collected folder, a plaso timeline (.plaso,
+  dynamic CSV, l2tcsv, json_line), a folder of .evtx event logs (one host), a single .evtx
+  file, or a folder to search recursively.
 
   -o, --output <file.html>     report path (default: LateralTrace_report.html)
       --case <name>            case name shown in the report
@@ -217,8 +246,8 @@ Every finding is mapped to MITRE ATT&CK. The rule catalogue in the report (*Sour
 
 | Route | Evidence |
 |---|---|
-| **RDP (inbound)** | 4624 type 10/12/7 (and NLA type 3), 4625, 4778/4779, LSM 21/22/23/24/25/39/40, RCM 1149, RdpCoreTS 131/140, Restricted Admin logons |
-| **RDP (outbound)** | RDPClient/ClientActiveXCore 1024/1102/1029, 4648 `TERMSRV/`, Terminal Server Client MRU and `UsernameHint`, `Default.rdp`, bitmap cache, mstsc prefetch, Jump Lists, LNK files |
+| **RDP (inbound)** | 4624 type 10/12/7 (and NLA type 3), 4625, 4778/4779, LSM 21/22/23/24/25/39/40, RCM 1149, RdpCoreTS 131/140, Restricted Admin logons; virtual input devices of each session, rdpclip and tstheme execution, User Access Logging |
+| **RDP (outbound)** | RDPClient/ClientActiveXCore 1024/1102/1029, 4648 `TERMSRV/`, Terminal Server Client MRU and `UsernameHint`, `Default.rdp`, bitmap cache, mstsc execution (prefetch, UserAssist, BAM, SRUM, Amcache), Jump Lists, LNK and `.rdp` files; *confirmed by n sources* when independent artifacts name the same server |
 | **SSH** | Windows OpenSSH (event 4), Linux auth.log/secure/journal (Accepted/Failed/Invalid/PAM), plaso `syslog:ssh:*`, utmp/wtmp/btmp, ssh/scp/sftp/plink/PuTTY/WinSCP client traces, known_hosts, authorized_keys |
 | **SMB / shares** | 5140/5145 (admin shares, executable writes to `ADMIN$`/`C$`, named pipes svcctl, atsvc, winreg, samr/lsarpc and the pipes of common remote-execution tools), SMBClient/SMBServer, `net use`, MountPoints2 / Map Network Drive MRU |
 | **PsExec & clones** | 7045/4697 PSEXESVC and Impacket-style random services, `%COMSPEC%` services, PsExec pipes, prefetch, Sysinternals `EulaAccepted` |
@@ -230,7 +259,7 @@ Every finding is mapped to MITRE ATT&CK. The rule catalogue in the report (*Sour
 | **Remote-access tools** | AnyDesk, TeamViewer (connection logs), ScreenConnect, Splashtop, RustDesk, Atera, NetSupport, LogMeIn, VNC and more (about 120 tools in the knowledge base) |
 | **VPN / tunnels** | RasClient/RemoteAccess, AnyConnect, OpenVPN, WireGuard; ngrok, cloudflared, chisel, frp, plink -R, netsh portproxy |
 | **Tool transfer & exfiltration** | executables written over SMB, certutil/bitsadmin/curl downloads, rclone/MEGAsync, scp to external hosts |
-| **Defence evasion** | 1102/104 log clearing, `wevtutil cl`, `Clear-EventLog`, firewall/RDP/WDigest/LocalAccountTokenFilterPolicy changes, Defender exclusions |
+| **Defence evasion** | 1102/104 log clearing, missing logs, gaps in record numbers, logs that start anew, deleted logs, prefetch and `.rdp` files (change journal), hidden tasks and accounts, `wevtutil cl`, `Clear-EventLog`, firewall/RDP/WDigest/LocalAccountTokenFilterPolicy changes, Defender exclusions |
 | **Sysmon** | 1, 3, 8, 10, 11, 12–14, 17/18 |
 
 ### How the findings are correlated
@@ -257,6 +286,8 @@ Every finding is mapped to MITRE ATT&CK. The rule catalogue in the report (*Sour
 Very noisy low and info rules are capped deterministically, keeping the earliest. Every medium-or-higher finding is always embedded, and so is every finding that a session, chain or other finding references. The caps are listed in the report.
 
 ## Performance
+
+**Disk images:** a 200 GB Windows 11 volume in an 85 GB E01 set of 44 segments takes about **18 s** to a finished report from an internal drive (3,200 artifact files, 415,000 records), and 11 s when Windows still has the files in its cache; a 97 GB volume in a 40 GB set takes 10 s and 5 s. Only the parts of the image that hold the file table and the artifacts are read, so the time hardly depends on the size of the disk. On slow external drives, reading is the limit.
 
 On a 12-core machine, the five-host scenario scaled with `--noise 400000` takes **2.4 s**. That is 2,000,114 rows (780 MB) across dynamic CSV, l2tcsv, json_line and `.plaso`. It gives the same 119 findings as the small scenario. Files are streamed through a keyword pre-filter and a worker pool, so memory stays low however large the input.
 
@@ -291,7 +322,7 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - log clearing, TeamViewer, rclone and a chisel tunnel.
 
   Benign noise is mixed in, including machine-account logons that must be ignored.
-- **`testdata/verify_report.py`** runs the analyser and makes 84 checks:
+- **`testdata/verify_report.py`** runs the analyser and makes 98 checks:
   - every detection and edge;
   - first access and the `203.0.113.45 → WS01 → FS01 → DC01` pivot chain;
   - host and account summaries, story references and evidence;
@@ -300,7 +331,9 @@ After building, the script checks that the exe imports only DLLs that ship with 
   - that the HTML has no external resources, includes the forensic report export, and that its packed data unpacks to exactly the analysis;
   - time zones: each host's configured zone from CSV, `.plaso` and the SYSTEM hive, and l2tcsv exports in Asia/Kolkata and America/Los_Angeles giving the same findings at the same UTC times as the UTC export;
   - RDP client server names as Windows logs them: an address with a trailing dot and mistyped addresses reach the right target;
-  - native event logs: every record reads exactly as Windows' event log API renders it (on Windows), every event-log finding, edge and the pivot chain of the plaso run are found again from the `.evtx` folders, evidence cites log and record, and damaged logs are handled: a record recovered from a cleared log, a corrupted record, a truncated copy, empty and non-EVTX files.
+  - native event logs: every record reads exactly as Windows' event log API renders it (on Windows), every event-log finding, edge and the pivot chain of the plaso run are found again from the `.evtx` folders, evidence cites log and record, and damaged logs are handled: a record recovered from a cleared log, a corrupted record, a truncated copy, empty and non-EVTX files;
+  - disk images: the same findings from every container format, RDP and PsExec activity that the event logs no longer show, a deleted `.rdp` file, tampered logs, and images that are incomplete, damaged, encrypted or hold another file system.
+- **`testdata/gen_image.py`** writes the image scenario: an NTFS volume with registry hives, event logs, prefetch, a jump list, an RDP cache and a change journal, as raw, split raw, GPT, E01, Ex01, VHD, VHDX, VMDK, VDI and QCOW2, plus damaged variants.
 
 Every push and pull request is built and tested by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)); pushing a `v*` tag publishes the release with the exe and its SHA-256 ([`release.yml`](.github/workflows/release.yml)).
 
@@ -310,6 +343,7 @@ The detection rules contain the command-line strings of attack tools, so a signa
 
 ## Limitations
 
+- Disk images: see [what is not read natively](#disk-images-and-collected-folders). Free space is not carved: a deleted artifact is found only while its entry in the file table, the change journal or a shadow copy still exists.
 - A timeline only contains what was logged, retained and parsed. When there is no finding, that does not prove there was no activity.
 - In dynamic and l2tcsv output, event messages come from plaso's formatter. The `Strings: [...]` list is parsed by position, using the documented EventData order for each event ID. When `xml_string` is available (json_line, `.plaso` or additional fields), names are read from the XML instead.
 - Artefacts without a host field (registry, prefetch, file system) are attributed to the host of their timeline file.
@@ -324,10 +358,14 @@ The detection rules contain the command-line strings of attack tools, so a signa
 | `src/gui.rs` | Win32 GUI (windows-sys, no framework; GDI and GDI+ drawing) |
 | `src/tz.rs` | time zone conversion for l2tcsv local times (fixed offsets and ICU) |
 | `src/input.rs` | format detection, streaming readers, worker pool |
+| `src/disk/` | disk images: E01/Ex01, raw, VHD(X), VMDK, VDI, QCOW2; partitions; NTFS; volume shadow copies |
+| `src/art/` | artifact readers: registry, prefetch, LNK and jump lists, SRUM and User Access Logging (ESE), `.rdp`, RDP cache, change journal, tool logs; `hunt.rs` finds them in an image or folder |
+| `src/rules_art.rs`, `src/cor_art.rs` | rules for these artifacts; correlation across them and tests for missing or edited event logs |
+| `src/imgcmd.rs` | the `image-info`, `image-verify` and `artifacts` commands |
 | `src/sqlite.rs` | read-only SQLite B-tree reader for `.plaso` |
 | `src/evtx.rs` | plaso evtx message, strings and XML parsing; EventData templates |
 | `src/evtxfile.rs` | native EVTX reader: chunks, Binary XML templates, recovery of records in unused space |
-| `src/regf.rs` | minimal registry hive reader for the SYSTEM hive next to event logs |
+| `src/regf.rs` | registry hive reader with transaction-log replay |
 | `src/rules.rs` | detection rules |
 | `src/kb.rs` | knowledge base: tools, pipes, status codes, ATT&CK, rule catalogue |
 | `src/correlate.rs` | sessions, brute force, Kerberoasting, inference, graph, chains, summaries |
@@ -336,7 +374,7 @@ The detection rules contain the command-line strings of attack tools, so a signa
 | `assets/report/` | the offline report app (HTML, CSS, JavaScript; no external libraries) |
 | `build.rs` | embeds the icon, version information and manifest |
 | `tools/make_icon.py` | renders `assets/logo.svg` into `assets/LateralTrace.ico` |
-| `testdata/` | synthetic scenario generator (plaso formats and `.evtx`), EVTX and hive writer, end-to-end verification |
+| `testdata/` | synthetic scenario generators (plaso formats, `.evtx`, disk images), EVTX, hive, NTFS and image writers, end-to-end verification |
 | `.github/workflows/` | CI build and test, and the tag-driven release |
 
 ## Credits
@@ -350,7 +388,7 @@ LateralTrace is written from scratch. The report's interface, graphs and animati
 | [memchr](https://github.com/BurntSushi/memchr) | fast byte searching while streaming | MIT or Unlicense |
 | [aho-corasick](https://github.com/BurntSushi/aho-corasick) | keyword pre-filter for timeline rows | MIT or Unlicense |
 | [regex](https://github.com/rust-lang/regex) | rule patterns | MIT or Apache-2.0 |
-| [miniz_oxide](https://github.com/Frommi/miniz_oxide) | zlib-compressed event data in `.plaso` files | MIT, Zlib or Apache-2.0 |
+| [miniz_oxide](https://github.com/Frommi/miniz_oxide) | zlib-compressed data in `.plaso` files and disk images | MIT, Zlib or Apache-2.0 |
 | [windows-sys](https://github.com/microsoft/windows-rs) | Win32 API bindings for the GUI | MIT or Apache-2.0 |
 
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists every crate compiled into the exe, including the ones these crates depend on, and the statically linked MinGW-w64 runtime.

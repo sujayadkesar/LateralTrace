@@ -150,6 +150,37 @@ pub fn l2t_to_utc(zone: &[u8], local_us: i64) -> i64 {
     out
 }
 
+/// Local wall-clock µs of a zone (Olson name or fixed offset) to UTC, without statistics.
+pub fn local_to_utc(zone: &[u8], local_us: i64) -> Option<i64> {
+    match zone_of(zone) {
+        Zone::Utc => Some(local_us),
+        Zone::Fixed(o) => Some(local_us - o * 1_000_000),
+        #[cfg(windows)]
+        Zone::Icu(cal) => icu_local_to_utc(cal, local_us).map(|u| u + local_us.rem_euclid(1_000_000)),
+        Zone::Unknown => None,
+    }
+}
+
+/// Olson name of a Windows time zone ("India Standard Time" -> "Asia/Calcutta"), or a fixed
+/// offset made from its bias when this Windows cannot tell.
+pub fn olson(windows_name: &str, bias: Option<i32>) -> String {
+    #[cfg(windows)]
+    if let Some(f) = icu().and_then(|i| i.win_id) {
+        let w: Vec<u16> = windows_name.encode_utf16().collect();
+        let mut out = [0u16; 128];
+        let mut st = 0i32;
+        let n = unsafe { f(w.as_ptr(), w.len() as i32, std::ptr::null(), out.as_mut_ptr(), 128, &mut st) };
+        if st <= 0 && n > 0 {
+            return String::from_utf16_lossy(&out[..n as usize]);
+        }
+    }
+    let _ = windows_name;
+    match bias {
+        Some(0) | None => "UTC".into(),
+        Some(b) => format!("{}{:02}:{:02}", if b > 0 { '-' } else { '+' }, b.abs() / 60, b.abs() % 60),
+    }
+}
+
 /// Zones met on this thread since the last call (for the file's warnings).
 pub fn take_stats() -> BTreeMap<String, ZoneUse> {
     STATS.with(|s| std::mem::take(&mut *s.borrow_mut()))
@@ -172,6 +203,7 @@ struct Icu {
     set_dt: unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, i32, *mut i32),
     get_ms: unsafe extern "C" fn(*const c_void, *mut i32) -> f64,
     canon: unsafe extern "C" fn(*const u16, i32, *mut u16, i32, *mut i8, *mut i32) -> i32,
+    win_id: Option<unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32>,
 }
 
 #[cfg(windows)]
@@ -192,6 +224,7 @@ fn icu() -> Option<&'static Icu> {
             set_dt: std::mem::transmute(f(b"ucal_setDateTime\0")?),
             get_ms: std::mem::transmute(f(b"ucal_getMillis\0")?),
             canon: std::mem::transmute(f(b"ucal_getCanonicalTimeZoneID\0")?),
+            win_id: f(b"ucal_getTimeZoneIDForWindowsID\0").map(|p| std::mem::transmute(p)),
         })
     })
     .as_ref()

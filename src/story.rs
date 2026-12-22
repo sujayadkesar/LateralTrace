@@ -96,11 +96,19 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
     // 1. scope
     {
         let mut p = P::new();
-        // plaso timelines and folders of event logs read natively (FileInfo.logs set)
-        let nat = a.files.iter().filter(|f| !f.logs.is_empty()).count();
+        // plaso timelines, disk images, collected files and folders of event logs
+        let img = a.files.iter().filter(|f| f.native && f.format.starts_with("disk image")).count();
+        let col = a.files.iter().filter(|f| f.native).count() - img;
+        let nat = a.files.iter().filter(|f| !f.native && !f.logs.is_empty()).count();
         let mut what = Vec::new();
-        if a.files.len() > nat {
-            what.push(format!("{} timeline file(s)", a.files.len() - nat));
+        if a.files.len() > nat + img + col {
+            what.push(format!("{} timeline file(s)", a.files.len() - nat - img - col));
+        }
+        if img > 0 {
+            what.push(format!("{} disk image(s)", img));
+        }
+        if col > 0 {
+            what.push(format!("{} set(s) of collected files", col));
         }
         if nat > 0 {
             what.push(format!("{} folder(s) of Windows event logs", nat));
@@ -118,8 +126,11 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
         p.t(". The rules produced ");
         p.b(format!("{} critical, {} high and {} medium", sev_count(SEV_CRIT), sev_count(SEV_HIGH), sev_count(SEV_MED)));
         p.t(format!(" findings (plus {} low / informational context events)", sev_count(SEV_LOW) + sev_count(SEV_INFO)));
-        let lm_edges = a.edges.iter().filter(|e| e.n_ok + e.n_other > 0 && e.method != "Kerberos TGS" && e.method != "NTLM").count();
+        let lm_edges = a.edges.iter().filter(|e| e.n_ok + e.n_other > 0 && !e.saved_only && e.method != "Kerberos TGS" && e.method != "NTLM").count();
         p.t(format!(" and reconstructed {} distinct source → target access paths.", lm_edges));
+        if let Some((x, y, n, of)) = a.peak {
+            p.t(format!(" {} of the {} critical and high findings fall between {} and {}. Remote access outside this period can be ordinary administration; compare it with what is normal in this network.", n, of, tsm(x), tsm(y)));
+        }
         paras.push(p.done("Scope", "scope"));
     }
 
@@ -195,7 +206,7 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
     {
         let mut p = P::new();
         if a.chains.is_empty() {
-            let mut es: Vec<_> = a.edges.iter().filter(|e| e.n_ok + e.n_other > 0 && e.method != "Kerberos TGS" && e.method != "NTLM").collect();
+            let mut es: Vec<_> = a.edges.iter().filter(|e| e.n_ok + e.n_other > 0 && !e.saved_only && e.method != "Kerberos TGS" && e.method != "NTLM").collect();
             es.sort_by(|x, y| y.sev.cmp(&x.sev).then(x.first.cmp(&y.first)));
             if es.is_empty() {
                 p.t("No successful host-to-host movement was reconstructed.");
@@ -410,7 +421,36 @@ pub fn build(a: &Analysis) -> (Vec<Para>, Vec<u32>) {
         if fromfile > 0 {
             p.t(format!("For {} file(s) the host name was derived from the file name because no event-log Computer field was present. ", fromfile));
         }
-        p.t("Artefacts without an embedded host name (registry, prefetch, file system) are attributed to the dominant host of their timeline file. Times are kept as UTC internally and shown in the time zone selected in the report header; events whose timestamp is implausible (before 1995 or far in the future) are excluded from the time span.");
+        let lost: Vec<&FileInfo> = a.files.iter().filter(|f| !f.lost.is_empty()).collect();
+        if !lost.is_empty() {
+            p.t("Evidence is incomplete: ");
+            for (i, f) in lost.iter().take(6).enumerate() {
+                p.t(if i > 0 { "; " } else { "" });
+                p.b(base_name(&f.path));
+                p.t(format!(" ({})", f.lost[0]));
+            }
+            p.t(". What lies in the missing part is not in this report. ");
+        }
+        // what the event logs could not tell
+        let gaps: Vec<&Finding> = fs.iter().filter(live).filter(|f| matches!(f.rule, "COR-LOG-GAP" | "LOG-CLEAR" | "LOG-OFF")).collect();
+        if !gaps.is_empty() {
+            p.t("Event logs were cleared, switched off or are missing on ");
+            let mut seen: Vec<&str> = Vec::new();
+            for f in &gaps {
+                if !seen.contains(&f.host.as_str()) && seen.len() < 6 {
+                    if !seen.is_empty() {
+                        p.t(", ");
+                    }
+                    p.b(if f.host.is_empty() { "a host".to_string() } else { f.host.clone() });
+                    p.t(" (");
+                    p.r(f.id);
+                    p.t(")");
+                    seen.push(f.host.as_str());
+                }
+            }
+            p.t("; for that time, remote access is reconstructed from the registry, prefetch, SRUM, jump lists and other artifacts, which show less than the logs would. ");
+        }
+        p.t("Artefacts without an embedded host name (registry, prefetch, file system) are attributed to the computer their timeline, image or folder comes from. Times are kept as UTC internally and shown in the time zone selected in the report header; events whose timestamp is implausible (before 1995 or far in the future) are excluded from the time span.");
         paras.push(p.done("Method & caveats", "caveats"));
     }
 
